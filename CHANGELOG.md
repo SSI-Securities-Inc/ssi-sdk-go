@@ -28,7 +28,8 @@ README); `ssi` is the facade package.
   the streaming WebSocket (handshake refused with 403, or a `{"code":403}` refusal frame; on the stream only when the 403
   persists after the SDK has refreshed the token once and retried). See the Changed note: a plain type
   assertion to `*AuthenticationError` no longer matches a 403. The trading WebSocket does **not** change: it keeps
-  `*TradingWSError` with `Status` 403.
+  `*TradingWSError` with `Status` 403. `NewForbiddenError(message, code, statusCode, responseBody)` builds one, and its
+  `Unwrap()` returns the embedded `*AuthenticationError`.
 - **`Config.AcceptLanguage` (opt-in)** and `ssisdk.ValidateAcceptLanguage(tag)` (`MaxAcceptLanguageLength` = 35): one language
   tag (`"vi"`, `"en"`, `"en-US"`: ASCII letters, digits and `-`, at most 35 characters). When set, every REST request carries
   one `Accept-Language` header; the server answers in Vietnamese when it contains `vi` and in English otherwise (a 403 for a
@@ -51,6 +52,12 @@ README); `ssi` is the facade package.
     it is informational, not a contract. `LastCloseInfo()` returns a copy, is `nil` before the first close, is reset by a new
     `Connect` and survives an automatic reconnect. A panic in your callback is recovered (logged at debug, type name only).
     Reconnect behaviour is unchanged.
+  - The callback runs on the SDK's own goroutine with no lock held: keep it short, and do not call `Disconnect` from it. On
+    the trading WebSocket it runs after the commands still waiting were woken.
+  - The lower-level `transport.WebSocketClient` has the same `SetOnClose` / `LastCloseInfo`. `transport.NewCloseInfo(code,
+    reason)` builds a `CloseInfo` with the reason cleaned and cut (`transport.CloseMaxReasonRunes` = 120,
+    `transport.CloseMaxReasonBytes` = 123), and `transport.CloseInfoFromError(err)` reads it from a failed read (any error
+    that is not a close frame gives 1006 with no reason).
   - A trading command still waiting when the server closes the socket fails with the same `*WebSocketError` as before, now with
     `(code 1008, reason "...")` added to the message (`errors.As` to `*WebSocketError` still works; it does not become
     `*TradingWSError`).
@@ -66,8 +73,13 @@ README); `ssi` is the facade package.
     `Rejected` and `Partial` rather than `Message`. `Subscribed` and `RejectedCategory.Count` are numbers; `tradingws.AckCountUnknown`
     (`-1`) means the number could not be read. `Unparsed` is true when part of the text was not recognised and was dropped.
   - A partly refused subscribe still has `Status` `"ok"`: check `Partial` and `Rejected`. Categories: `Invalid`,
-    `Denied (scope)`, `Denied (account)`, `Rejected (subscription limit reached)`. Topic names are never in the result, the
-    error or the log.
+    `Denied (scope)`, `Denied (account)`, `Rejected (subscription limit reached)` (constants `tradingws.RejectInvalid`,
+    `RejectDeniedScope`, `RejectDeniedAccount`, `RejectLimitReached`). Topic names are never in the result, the error or the
+    log.
+  - The matching ack is consumed by the call and is not passed to `SetOnEvent`; other frames (another channel or method, a
+    frame with an `id`) still go there. Bad input (empty channel, no topics or an empty topic, `WithAckTimeoutMs` outside
+    1..2147483647) returns `*ValidationError` before anything is sent. A `{"code","msg"}` refusal frame while waiting returns
+    that refusal's `*TradingWSError`, with its text cleaned and cut to 200 characters.
   - Calls run one after another on a client (the ack has no `id`). The existing `Subscribe*` methods are unchanged and do not
     wait. `RejectionError` and `Client.Rejection()` still carry the server's text unchanged. See Known limitations for the
     ack-matching limit.
@@ -88,7 +100,8 @@ README); `ssi` is the facade package.
   the master data prices are not covered.
 - `portfolio.Service`: `GetEquityPositionsWithOptions`, `GetDerivativePositionsWithOptions`, `GetOpenDerivativePositionsWithOptions`,
   `GetClosedDerivativePositionsWithOptions` (option `WithQuerySummary(bool)`, default true) and `GetTodayOrdersWithOptions`,
-  `GetHistoricalOrdersWithOptions` (options `WithSymbol`, `WithOrderStatus`, default not sent). The old methods keep their
+  `GetHistoricalOrdersWithOptions` (options `WithSymbol`, `WithOrderStatus`, default not sent; a blank value is not sent).
+  The option types are `portfolio.PositionOption` and `portfolio.OrderBookOption`. The old methods keep their
   signatures. The values go to the server as they are; the SDK does not interpret `querySummary=false`.
 - `portfolio.EquityAccountBalance`: five flags `HasInterestLoan`, `HasOverdueFeeLoan`, `HasAdvanceCashT0`, `HasAdvanceCashT1`,
   `HasDividend`. For equity accounts the server currently sends these five values as `null` (or leaves them out) because its
@@ -186,7 +199,7 @@ README); `ssi` is the facade package.
   Other validation messages that echo a non-date value (symbol, board, operator, interval, ...) are not changed.
 - `trading.FCOInfo` and `stream.FCOOrderUpdateMessage` no longer print the user identifier (`ClientID` / `Username`, read from the
   server's `username`) with `%v`, `%+v`, `%#v`, `%s` or a log line, like `FCOCancelResponse`. The fields can still be read and
-  `json.Marshal` output is unchanged.
+  `json.Marshal` output is unchanged. Optional numbers of `FCOInfo` now print as their value, not as a pointer address.
 - Subscribe acks: when the server answers a subscribe or unsubscribe with `status: ok` but refused part of it (`Invalid`,
   `Denied`, `Rejected (subscription limit reached)`), the SDK logs one line with the category and count only. No event or
   callback is added, and topic names and server text are never logged. `transport.AckErrorCategory` also recognises the
@@ -262,7 +275,8 @@ README); `ssi` is the facade package.
 
 ### Deprecated
 - Marked with `// Deprecated:` because the server does not send them (they stay and read as before): `market.SecuritiesInfo.Index`,
-  `market.SecuritiesSummary.Ceiling`, `Floor` and `RefPrice` (each is always empty / zero). The old `Deprecated` notes on
+  `market.SecuritiesSummary.Ceiling`, `Floor` and `RefPrice` (each is always empty / zero; use `GetMasterData` for the
+  ceiling, floor and reference price). The old `Deprecated` notes on
   `market.DownloadDataRequest` and `market.DownloadData` keep their status; only the reason text was corrected (see Changed).
   Nothing was removed.
 
@@ -278,7 +292,12 @@ README); `ssi` is the facade package.
 - `SubscribeWithAck`: the ack has no `id`, so it is matched by method and channel. If one call times out, its ack can arrive later and
   be taken by the next subscribe on the same channel; after a timeout, wait and check before subscribing again. `Message`, `Rejected`
   and `Partial` come from the server's ack text and may change with the server version. The server still writes topic names into
-  that text; the SDK counts and drops them, but a topic name that contains a comma makes a `Count` wrong.
+  that text; the SDK counts and drops them, but a topic name that contains a comma makes a `Count` wrong. A plain `Subscribe`
+  has the same wire form and does not wait in the same queue: do not run it on the same channel while a `SubscribeWithAck`
+  is waiting.
+- `...Raw` fields are exact only when the server sends the value as a JSON string (the Data API does for these fields). A
+  JSON number has already been decoded into `float64` by the REST client, so the `...Raw` text is then the shortest digits
+  that round-trip that `float64` (no exponent), not the server's original digits.
 - Local checks of the REST order book are thinner than the WebSocket one: `portfolio.Service.GetHistoricalOrdersWithOptions` requires
   `fromDate` and `toDate` but does not check the date format or the range locally (the server answers 400004 / 400009), and
   `portfolio.OrderBookRequest.ToMap()` leaves `from` / `to` out when empty. The public REST functions have no path that sends a
