@@ -11,7 +11,6 @@ Phiên bản 3.4.2. Thay đổi và breaking changes: [CHANGELOG.md](CHANGELOG.m
 
 ## Mục lục
 
-- [Thay đổi ở 3.4.2](#thay-đổi-ở-342)
 - [Cài đặt](#cài-đặt)
 - [Cấu hình](#cấu-hình)
 - [Kiến trúc Client](#kiến-trúc-client)
@@ -24,20 +23,6 @@ Phiên bản 3.4.2. Thay đổi và breaking changes: [CHANGELOG.md](CHANGELOG.m
 - [Xử lý lỗi](#7-xử-lý-lỗi)
 - [Cấu hình nâng cao](#8-cấu-hình-nâng-cao)
 - [API Reference](#api-reference)
-
----
-
-## Thay đổi ở 3.4.2
-
-Chi tiết đầy đủ: [CHANGELOG.md](CHANGELOG.md). Bản này đổi một số **hành vi mặc định**; đọc trước khi nâng cấp:
-
-- **GET tự retry (mặc định BẬT):** `Config.MaxGetRetries` mặc định 3 (đặt trong `NewConfig`), retry khi 502/503/504, lỗi kết nối và timeout. `0` tắt hẳn (kể cả retry timeout). `Config` dựng bằng struct literal không qua `NewConfig` có `MaxGetRetries = 0`, tức là tắt. POST/PUT/DELETE (lệnh, OTP, xác thực) không bao giờ được retry. Xem [mục 8](#8-cấu-hình-nâng-cao).
-- **Hàm danh sách của market data không còn nuốt lỗi:** response là object có `code` khác 200/204 thì trả `*fc.APIError`, kể cả khi có kèm `data`.
-- **HTTP 403 là `*fc.ForbiddenError`** (nhúng `AuthenticationError`). `errors.As(err, &authErr)` với `*fc.AuthenticationError` vẫn bắt được 403, nhưng type assertion trực tiếp (`err.(*fc.AuthenticationError)`) hoặc `case *fc.AuthenticationError:` trong type switch thì **không còn** khớp 403: hãy dùng `errors.As`. Xem [mục 7](#7-xử-lý-lỗi).
-- **Mới:** `SetOnClose` / `LastCloseInfo` (mã đóng WebSocket), `SubscribeWithAck` (Trading WebSocket chờ ack), `PlaceBatchOrders` / `CancelBatchOrders` có kiểu trên Trading WebSocket, các trường `...Raw` (chuỗi nguyên văn của giá/giá trị) và `VolumeRaw`, các cờ `Has...` của `EquityAccountBalance`, tuỳ chọn `WithQuerySummary` / `WithSymbol` / `WithOrderStatus`, `Config.AcceptLanguage` (tuỳ chọn), mức log `WARN`.
-- **Kiểm tra cục bộ chặt hơn:** `QueryOrderBook` (Trading WebSocket) bắt buộc `FromDate`/`ToDate`; `fco.list` chỉ nhận ngày `yyyy/MM/dd` (không giờ); `tradingDate` của index/board summary được kiểm tra; năm `0000` bị từ chối.
-- **Topic dạng `A-B` là danh sách mã** nối bằng `-` (không phải khoảng theo bảng chữ cái).
-- **Giới hạn đã biết:** 4 cặp mã lỗi trùng giá trị; `notifyId` > 2^53 đọc sai; batch SDK mặc định 20 (code server mặc định 50, production chưa xác nhận); `SetOnClose` không được gọi khi server từ chối lúc bắt tay (403/1008) vì SDK tự đóng socket. Bản này chưa chạy với server thật.
 
 ---
 
