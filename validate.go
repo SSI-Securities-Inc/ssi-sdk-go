@@ -68,6 +68,31 @@ const (
 	DateTimeLayout = "2006/01/02 15:04:05"
 )
 
+// echoMax is how many characters of a caller's date text an error message repeats.
+const echoMax = 32
+
+// echoSafe returns text that is safe to put in an error message (and so in a log line): at most
+// echoMax characters followed by "..." when it was longer, and every character outside the
+// printable ASCII range 0x20-0x7e (control characters, CR/LF/tab/NUL, non-ASCII, invalid UTF-8)
+// shown as '?'. It only changes how a rejected value is shown, never whether it is rejected.
+func echoSafe(text string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range text {
+		if n == echoMax {
+			b.WriteString("...")
+			break
+		}
+		if r >= 0x20 && r <= 0x7e {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('?')
+		}
+		n++
+	}
+	return b.String()
+}
+
 // ParseDateArg parses a YYYY/MM/DD (optionally YYYY/MM/DD HH:MM:SS) request date.
 // allowTime also accepts the datetime layout; timeRequired accepts only it (FCO dates).
 func ParseDateArg(value, fieldName string, allowTime, timeRequired bool) (time.Time, error) {
@@ -86,10 +111,14 @@ func ParseDateArg(value, fieldName string, allowTime, timeRequired bool) (time.T
 	}
 	for _, l := range layouts {
 		if t, err := time.ParseInLocation(l, value, time.Local); err == nil {
+			// Go parses year 0000, .NET DateTime (the server) has no year 0: refuse it here.
+			if y := t.Year(); y < 1 || y > 9999 {
+				return time.Time{}, NewValidationError(fmt.Sprintf("%s must be formatted %s with a year from 0001 to 9999, got '%s'", fieldName, expected, echoSafe(value)))
+			}
 			return t, nil
 		}
 	}
-	return time.Time{}, NewValidationError(fmt.Sprintf("%s must be formatted %s, got '%s'", fieldName, expected, value))
+	return time.Time{}, NewValidationError(fmt.Sprintf("%s must be formatted %s, got '%s'", fieldName, expected, echoSafe(value)))
 }
 
 // RequireDateRange validates a from/to pair: both well formed, from <= to, optional span cap
@@ -104,7 +133,7 @@ func RequireDateRange(from, to string, allowTime, timeRequired bool, maxDays int
 		return err
 	}
 	if start.After(end) {
-		return NewValidationError(fmt.Sprintf("from must not be after to (%s > %s)", from, to))
+		return NewValidationError(fmt.Sprintf("from must not be after to (%s > %s)", echoSafe(from), echoSafe(to)))
 	}
 	if maxDays > 0 && end.Sub(start) > time.Duration(maxDays)*24*time.Hour {
 		return NewValidationError(fmt.Sprintf("date range must not exceed %d days", maxDays))

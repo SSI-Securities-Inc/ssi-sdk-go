@@ -86,6 +86,11 @@ func ToOptFloat64(v interface{}) *float64 {
 }
 
 // ToInt converts a value to int (0 when missing or invalid); fractions truncate toward zero.
+//
+// It is int(ToInt64(v)), so it holds the full int64 range only where int is 64 bits. On a
+// 32-bit platform int is 32 bits and a value beyond -2147483648..2147483647 silently wraps (the
+// high bits are dropped, there is no clamp and no error). Use ToInt64 where a value can be that
+// large. Model int fields filled through ToInt inherit this limit.
 func ToInt(v interface{}) int {
 	return int(ToInt64(v))
 }

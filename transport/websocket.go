@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,12 +71,27 @@ type session struct {
 	rejected  chan struct{}
 	mu        sync.Mutex
 	rejection map[string]interface{}
+	local     bool // the SDK itself is closing this socket (not the server)
 }
 
 func (s *session) rejectionFrame() map[string]interface{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.rejection
+}
+
+// markLocal records that the SDK closes this socket, so the read error that follows is not
+// reported as a close by the server.
+func (s *session) markLocal() {
+	s.mu.Lock()
+	s.local = true
+	s.mu.Unlock()
+}
+
+func (s *session) closedLocally() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.local
 }
 
 // WebSocketClient is the WebSocket client for SSI real-time streaming.
@@ -96,6 +112,12 @@ type WebSocketClient struct {
 	random func() float64
 	clock  func() int64 // epoch milliseconds
 	sleep  func(ms int, stop <-chan struct{}) bool
+	// refreshTimer starts the token-refresh timer (ms <= ssi.WSTokenRefreshMaxWaitMs) and returns
+	// its channel and its Stop.
+	refreshTimer func(ms int64) (<-chan time.Time, func() bool)
+	// monotonic is milliseconds on a monotonic clock; it spaces proactive token refreshes
+	// (ssi.WSTokenRefreshMinIntervalMs) and is not affected by changes of the wall clock.
+	monotonic func() int64
 
 	mu         sync.Mutex
 	token      string
@@ -105,6 +127,8 @@ type WebSocketClient struct {
 	lastErr    error
 	reconnects int
 	onState    func(ConnectionEvent)
+	onClose    func(CloseInfo)
+	lastClose  *CloseInfo
 
 	writeMu sync.Mutex
 
@@ -123,7 +147,9 @@ func NewWebSocketClient(config *ssi.Config, opts ...WSOption) *WebSocketClient {
 		book:          NewSubscriptionBook(),
 		random:        defaultRandom,
 		clock:         func() int64 { return time.Now().UnixMilli() },
+		monotonic:     monotonicMs,
 		sleep:         sleepOrStop,
+		refreshTimer:  newRefreshTimer,
 	}
 	c.dial = c.defaultDial
 	for _, opt := range opts {
@@ -131,6 +157,11 @@ func NewWebSocketClient(config *ssi.Config, opts ...WSOption) *WebSocketClient {
 	}
 	return c
 }
+
+// monotonicBase anchors monotonicMs: time.Since reads Go's monotonic clock reading.
+var monotonicBase = time.Now()
+
+func monotonicMs() int64 { return time.Since(monotonicBase).Milliseconds() }
 
 func sleepOrStop(ms int, stop <-chan struct{}) bool {
 	t := time.NewTimer(time.Duration(ms) * time.Millisecond)
@@ -141,6 +172,11 @@ func sleepOrStop(ms int, stop <-chan struct{}) bool {
 	case <-stop:
 		return false
 	}
+}
+
+func newRefreshTimer(ms int64) (<-chan time.Time, func() bool) {
+	t := time.NewTimer(time.Duration(ms) * time.Millisecond)
+	return t.C, t.Stop
 }
 
 func (c *WebSocketClient) defaultDial(rawURL string, header http.Header) (wsConn, int, error) {
@@ -176,6 +212,55 @@ func (c *WebSocketClient) SetOnState(fn func(ConnectionEvent)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.onState = fn
+}
+
+// SetOnClose registers the callback that receives the close code and reason each time the server
+// ends the socket or the connection drops (code 1006 when there was no close frame); nil clears
+// it. It is called once per closed socket and NOT when this client closes the socket itself
+// (Disconnect, a planned token refresh). It runs on the SDK's own goroutine without any lock held:
+// keep it short and do not call Disconnect from it. A panic in it is recovered. The reason is
+// text from the server for people and logs, not a contract.
+func (c *WebSocketClient) SetOnClose(fn func(CloseInfo)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onClose = fn
+}
+
+// LastCloseInfo is how the latest socket was closed by the server (or dropped); nil before the
+// first such close and after a new Connect. It is kept across automatic reconnects.
+func (c *WebSocketClient) LastCloseInfo() *CloseInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lastClose == nil {
+		return nil
+	}
+	info := *c.lastClose
+	return &info
+}
+
+// noteClosed stores, logs and reports a close by the server. The callback runs with no lock held.
+func (c *WebSocketClient) noteClosed(info CloseInfo) {
+	c.mu.Lock()
+	stored := info
+	c.lastClose = &stored
+	handler := c.onClose
+	c.mu.Unlock()
+	switch {
+	case info.Code == 0 && info.Reason == "":
+	case info.IsNormal():
+		wsLog.Info("WebSocket closed by the server (%s)", info)
+	default:
+		wsLog.Warn("WebSocket closed by the server (%s)", info)
+	}
+	if handler == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			wsLog.Debug("Error in the on_close handler: %T", r) // type only: never the content
+		}
+	}()
+	handler(info)
 }
 
 // LastError is the error that ended the supervisor (a connection that could not be recovered).
@@ -217,10 +302,24 @@ func requireWSS(rawURL string) error {
 	return nil
 }
 
+// authFailure is the error once a refusal persists after the token was refreshed: a 403 gives
+// *ssi.ForbiddenError (which unwraps to *ssi.AuthenticationError), anything else (401) an
+// *ssi.AuthenticationError.
 func authFailure(status int) error {
-	return ssi.NewAuthenticationError(
-		fmt.Sprintf("WebSocket authentication failed after refreshing the token (%d)", status),
-		fmt.Sprint(status), status, nil)
+	message := fmt.Sprintf("WebSocket authentication failed after refreshing the token (%d)", status)
+	if status == 403 {
+		return ssi.NewForbiddenError(message, fmt.Sprint(status), status, nil)
+	}
+	return ssi.NewAuthenticationError(message, fmt.Sprint(status), status, nil)
+}
+
+// rejectionStatus is the status in the code of a {"code","msg"} refusal frame: 403 when the frame
+// says 403, otherwise 401 (the only other code that ClassifyRejection treats as an auth refusal).
+func rejectionStatus(frame map[string]interface{}) int {
+	if f, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(frame["code"])), 64); err == nil && int(f) == 403 {
+		return 403
+	}
+	return 401
 }
 
 // Connect opens the WebSocket and keeps it open. It returns once the first connection is
@@ -247,7 +346,7 @@ func (c *WebSocketClient) ConnectContext(ctx context.Context) error {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	ready := make(chan error, 1)
-	c.stop, c.done, c.lastErr = stop, done, nil
+	c.stop, c.done, c.lastErr, c.lastClose = stop, done, nil, nil
 	c.mu.Unlock()
 
 	go c.supervise(stop, done, ready)
@@ -277,6 +376,7 @@ func (c *WebSocketClient) Disconnect() {
 		close(stop)
 	}
 	if sess != nil {
+		sess.markLocal()
 		_ = sess.conn.Close()
 	}
 	if done != nil {
@@ -390,6 +490,7 @@ func (c *WebSocketClient) closeSession(sess *session) {
 	}
 	c.mu.Unlock()
 	if sess != nil {
+		sess.markLocal()
 		_ = sess.conn.Close()
 	}
 }
@@ -404,33 +505,55 @@ func (c *WebSocketClient) resubscribe(conn wsConn) error {
 }
 
 // serve runs one socket until it closes, the server rejects it, or it must be cycled. It returns
-// "closed", "rejected", "refresh" or "stop".
-func (c *WebSocketClient) serve(sess *session, stop <-chan struct{}) string {
+// "closed", "rejected", "refresh" or "stop". lastRefreshMs (monotonic) is when the previous
+// proactive refresh happened, if refreshed: a refresh that is due sooner than
+// ssi.WSTokenRefreshMinIntervalMs after it waits for the rest of that interval on this socket.
+func (c *WebSocketClient) serve(sess *session, stop <-chan struct{}, lastRefreshMs int64, refreshed bool) string {
 	listenDone := make(chan struct{})
 	go func() {
 		defer close(listenDone)
 		c.listen(sess)
 	}()
-	var refresh <-chan time.Time
+	// The expiry is read once per socket: the socket keeps the token it was opened with.
 	var expires float64
 	if c.expiryProvider != nil {
 		expires = c.expiryProvider()
 	}
-	if ms, ok := MsUntilRefresh(int64(expires*1000), c.clock(), ssi.WSTokenRefreshLeadMs); ok {
-		timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
-		defer timer.Stop()
-		refresh = timer.C
-	}
 	reason := ""
-	select {
-	case <-listenDone:
-		reason = "closed"
-	case <-sess.rejected:
-		reason = "rejected"
-	case <-refresh:
-		reason = "refresh"
-	case <-stop:
-		reason = "stop"
+	held := false
+	for reason == "" {
+		var refresh <-chan time.Time
+		stopTimer := func() bool { return false }
+		// A wait is at most ssi.WSTokenRefreshMaxWaitMs; when it ends before the refresh is due
+		// (due == false) the loop only works the wait out again, it does not reconnect.
+		ms, due, ok := refreshWaitMs(expires, c.clock(), ssi.WSTokenRefreshLeadMs)
+		if ok && due {
+			// Without this a token whose expiry is already past (or inside the lead) right after
+			// a refresh would make the stream refresh and reconnect in a tight loop.
+			if hold := refreshSpacingMs(lastRefreshMs, c.monotonic(), refreshed); hold > ms {
+				if !held {
+					held = true
+					wsLog.Warn("Token refresh held %d ms: the new token is already due for refresh (minimum interval between refreshes)", hold)
+				}
+				ms = hold
+			}
+		}
+		if ok {
+			refresh, stopTimer = c.refreshTimer(ms)
+		}
+		select {
+		case <-listenDone:
+			reason = "closed"
+		case <-sess.rejected:
+			reason = "rejected"
+		case <-refresh:
+			if due {
+				reason = "refresh"
+			}
+		case <-stop:
+			reason = "stop"
+		}
+		stopTimer()
 	}
 	// A refusal frame is followed by a close; report the cause, not the symptom.
 	if reason == "closed" && sess.rejectionFrame() != nil {
@@ -465,6 +588,9 @@ func (c *WebSocketClient) supervise(stop <-chan struct{}, done chan<- struct{}, 
 			return false
 		}
 	}
+	// Monotonic time of the latest proactive refresh since this Connect (see serve).
+	var lastRefreshMs int64
+	refreshed := false
 	var current *session
 	defer func() { c.closeSession(current) }()
 
@@ -519,7 +645,7 @@ func (c *WebSocketClient) supervise(stop <-chan struct{}, done chan<- struct{}, 
 			c.emit("reconnected", nil)
 		}
 
-		reason := c.serve(sess, stop)
+		reason := c.serve(sess, stop, lastRefreshMs, refreshed)
 		c.closeSession(sess)
 		current = nil
 		if reason == "stop" || stopped() {
@@ -537,13 +663,14 @@ func (c *WebSocketClient) supervise(stop <-chan struct{}, done chan<- struct{}, 
 		switch reason {
 		case "refresh":
 			forceRefresh = true // the old token is about to expire: get a new one
+			lastRefreshMs, refreshed = c.monotonic(), true
 			continue
 		case "rejected":
 			kind, retryAfter := ClassifyRejection(sess.rejectionFrame())
 			switch kind {
 			case RejectionAuth:
 				if authRetried {
-					c.fail(authFailure(401), ready, &pending)
+					c.fail(authFailure(rejectionStatus(sess.rejectionFrame())), ready, &pending)
 					return
 				}
 				authRetried, forceRefresh = true, true
@@ -581,6 +708,9 @@ func (c *WebSocketClient) listen(sess *session) {
 		_, raw, err := sess.conn.ReadMessage()
 		if err != nil {
 			wsLog.Info("WebSocket connection closed")
+			if !sess.closedLocally() {
+				c.noteClosed(CloseInfoFromError(err))
+			}
 			return
 		}
 		message := DecodeMessage(raw)
@@ -605,6 +735,10 @@ func (c *WebSocketClient) listen(sess *session) {
 func (c *WebSocketClient) dispatch(message map[string]interface{}) {
 	if category := AckErrorCategory(message); category != "" {
 		wsLog.Info("Server refused a %v request on %v: %s", message["method"], message["channel"], category)
+	} else if summary := ackPartialRejection(message); summary != "" {
+		// status "ok" but part of the request was refused. Categories and counts only: the
+		// server text names the topics (an order/portfolio topic can carry an account number).
+		wsLog.Info("Server partly refused a %v request on %v: %s", message["method"], message["channel"], summary)
 	}
 	for _, route := range RoutesOf(message) {
 		c.handlerMu.RLock()

@@ -25,20 +25,48 @@ type Config struct {
 	APISecret       string
 	PrivateKey      string
 	// TimeoutMs is the HTTP request timeout and the WebSocket handshake timeout, in milliseconds.
-	TimeoutMs  int
+	TimeoutMs int
+	// MaxRetries caps the retries after a request timeout. For a GET the retries are also limited
+	// by MaxGetRetries (they share one budget).
 	MaxRetries int
-	// RetryDelayMs is the first retry delay in milliseconds; it doubles on every further retry.
+	// MaxGetRetries is how many times a REST GET is retried after the first call when the failure
+	// looks transient: HTTP 502/503/504, a network-level connection error or a request timeout.
+	// The default (NewConfig) is DefaultMaxGetRetries (3), so a GET makes at most 4 calls. 0 turns
+	// the automatic GET retry off (timeouts included); the valid range is 0 to
+	// MaxAllowedGetRetries (10), see ValidateMaxGetRetries. A bad value is refused with a
+	// *ValidationError by the first request of the client, which sends nothing.
+	//
+	// POST, PUT, DELETE and PATCH (orders, transfers, authentication) are never retried, nor is
+	// any 4xx, 500 or 429 (429 keeps its own wait), nor a call whose context was cancelled. The
+	// wait grows from 0.5 s with jitter (at most 5 s per retry and 15 s in total); a valid
+	// Retry-After on 502/503/504 is honoured up to 10 s.
+	//
+	// Set it on a Config from NewConfig. A Config built as a bare struct literal has the zero
+	// value 0, which means "off", like its other zero numeric settings.
+	MaxGetRetries int
+	// RetryDelayMs is the first retry delay in milliseconds; it doubles on every further retry
+	// (at most 5 s per retry).
 	RetryDelayMs int
 	// RateLimitPerSecond is the caller's own ceiling (0 = unlimited). The server's advertised
 	// limit can only lower it.
 	RateLimitPerSecond int
 	LogLevel           string
-	// MaxBatchOrders is the most orders in one batch request (server default 20). Bigger
-	// batches are refused locally.
+	// MaxBatchOrders is the most orders in one batch request. The SDK default is 20 (the
+	// MaxBatchOrders constant). The server's own limit is set per environment: the server code
+	// defaults to 50 and the production value is not confirmed. Bigger batches are refused
+	// locally, so raise this value if the server allows more.
 	MaxBatchOrders int
 	Proxy          string
 	// UserAgent is an optional User-Agent for HTTP requests and order payloads.
 	UserAgent string
+	// AcceptLanguage is an optional language tag sent as the Accept-Language header of REST
+	// requests (not on WebSockets). Empty (the default) sends no header. The server answers in
+	// Vietnamese when the value contains "vi" and in English otherwise, so "vi" and "en" are
+	// the useful values; 403 (missing scope) and 429 messages are always English. It must be one
+	// language tag: ASCII letters, digits and "-" only, at most 35 characters (see
+	// ValidateAcceptLanguage). A bad value is refused with a *ValidationError by the first
+	// request of the client, which sends nothing.
+	AcceptLanguage string
 	// AutoReconnect re-opens a dropped streaming socket automatically. NewConfig sets it true.
 	AutoReconnect bool
 	// OTPPollIntervalMs is the time between Smart OTP approval polls, in milliseconds.
@@ -57,6 +85,7 @@ func NewConfig(clientID string) *Config {
 		TradingWSDomain:    DefaultTradingWSDomain,
 		TimeoutMs:          DefaultTimeoutMs,
 		MaxRetries:         DefaultMaxRetries,
+		MaxGetRetries:      DefaultMaxGetRetries,
 		RetryDelayMs:       DefaultRetryDelayMs,
 		RateLimitPerSecond: DefaultRateLimitPerSecond,
 		LogLevel:           "INFO",
@@ -65,6 +94,49 @@ func NewConfig(clientID string) *Config {
 		OTPPollIntervalMs:  DefaultOTPPollIntervalMs,
 		OTPPollMaxWaitMs:   DefaultOTPPollMaxWaitMs,
 	}
+}
+
+const (
+	// DefaultMaxGetRetries is the default of Config.MaxGetRetries: retries after the first call,
+	// so a GET makes at most 4 calls.
+	DefaultMaxGetRetries = 3
+	// MaxAllowedGetRetries is the largest Config.MaxGetRetries accepted.
+	MaxAllowedGetRetries = 10
+)
+
+// ValidateMaxGetRetries checks a Config.MaxGetRetries value: 0 (retry off) to
+// MaxAllowedGetRetries. The error is a *ValidationError with a fixed message that never contains
+// the value.
+func ValidateMaxGetRetries(n int) error {
+	if n < 0 || n > MaxAllowedGetRetries {
+		return NewValidationError("MaxGetRetries must be between 0 and 10")
+	}
+	return nil
+}
+
+// MaxAcceptLanguageLength is the longest AcceptLanguage accepted (the BCP 47 tag length limit).
+const MaxAcceptLanguageLength = 35
+
+// ValidateAcceptLanguage checks a Config.AcceptLanguage value. The empty string is valid (no
+// header is sent). Otherwise the value must be one language tag: ASCII letters, digits and "-",
+// at most MaxAcceptLanguageLength characters. Control characters, line breaks, spaces, ",", ";",
+// "=" and everything else are refused, so the value cannot inject another header or turn into a
+// list with q-values. The error is a *ValidationError and never contains the value.
+func ValidateAcceptLanguage(tag string) error {
+	if tag == "" {
+		return nil
+	}
+	if len(tag) > MaxAcceptLanguageLength {
+		return NewValidationError(fmt.Sprintf("AcceptLanguage is too long (max %d characters)", MaxAcceptLanguageLength))
+	}
+	for i := 0; i < len(tag); i++ {
+		b := tag[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' {
+			continue
+		}
+		return NewValidationError("AcceptLanguage must be a single language tag of ASCII letters, digits and '-' (for example \"vi\" or \"en-US\")")
+	}
+	return nil
 }
 
 // Normalized returns a copy of c with blank endpoints and invalid numeric settings replaced by

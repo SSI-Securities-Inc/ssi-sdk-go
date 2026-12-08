@@ -16,6 +16,7 @@ type Level int32
 const (
 	LevelDebug Level = iota
 	LevelInfo
+	LevelWarn
 	LevelError
 )
 
@@ -36,11 +37,13 @@ func SetLevel(level Level) {
 	globalLevel.Store(int32(level))
 }
 
-// SetLevelFromString sets the global log level from a string ("DEBUG", "INFO", "ERROR").
+// SetLevelFromString sets the global log level from a string ("DEBUG", "INFO", "WARN", "ERROR").
 func SetLevelFromString(s string) {
 	switch strings.ToUpper(s) {
 	case "DEBUG":
 		SetLevel(LevelDebug)
+	case "WARN", "WARNING":
+		SetLevel(LevelWarn)
 	case "ERROR":
 		SetLevel(LevelError)
 	default:
@@ -79,6 +82,13 @@ func (l *Logger) Debug(format string, args ...interface{}) {
 func (l *Logger) Info(format string, args ...interface{}) {
 	if l.enabled(LevelInfo) {
 		l.output("INFO ", format, args...)
+	}
+}
+
+// Warn logs a WARN-level message (when the global level is DEBUG, INFO or WARN).
+func (l *Logger) Warn(format string, args ...interface{}) {
+	if l.enabled(LevelWarn) {
+		l.output("WARN ", format, args...)
 	}
 }
 

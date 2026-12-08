@@ -57,6 +57,17 @@ type RateLimitError struct {
 	Reset *float64
 }
 
+// ForbiddenError is an AuthenticationError for HTTP 403: the token is valid but lacks the scope
+// the call needs (server code 403100), or the gateway refused the request. It unwraps to
+// *AuthenticationError, so existing code that uses errors.As with *AuthenticationError still
+// catches it; use errors.As with *ForbiddenError to tell it apart from a 401 (bad or expired
+// token). Message, Code, StatusCode, ResponseBody and Headers are the same as for any other
+// AuthenticationError. Over REST and the streaming WebSocket, 403 gives this type; the trading
+// WebSocket keeps *TradingWSError (Status 403).
+type ForbiddenError struct {
+	AuthenticationError
+}
+
 // SmartOTPPendingError: Smart OTP push-approval has not been confirmed on the device yet
 // (HTTP 202 / code 401114). Poll again with the same transaction id.
 type SmartOTPPendingError struct {
@@ -97,6 +108,7 @@ func (e *WebSocketError) Unwrap() error      { return &e.SSIError }
 func (e *ValidationError) Unwrap() error     { return &e.SSIError }
 func (e *RateLimitError) Unwrap() error      { return &e.SSIError }
 
+func (e *ForbiddenError) Unwrap() error                { return &e.AuthenticationError }
 func (e *SmartOTPPendingError) Unwrap() error          { return &e.AuthenticationError }
 func (e *SmartOTPRejectedError) Unwrap() error         { return &e.AuthenticationError }
 func (e *ReauthenticationRequiredError) Unwrap() error { return &e.AuthenticationError }
@@ -121,6 +133,10 @@ func NewAuthenticationError(message, code string, statusCode int, responseBody m
 			ResponseBody: responseBody,
 		},
 	}
+}
+
+func NewForbiddenError(message, code string, statusCode int, responseBody map[string]interface{}) *ForbiddenError {
+	return &ForbiddenError{AuthenticationError: *NewAuthenticationError(message, code, statusCode, responseBody)}
 }
 
 func NewAPIError(message, code string, statusCode int, responseBody map[string]interface{}) *APIError {
