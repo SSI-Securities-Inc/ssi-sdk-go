@@ -1,6 +1,7 @@
 package market
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -32,6 +33,7 @@ const (
 	epDataSecuritiesSummary = "/api/v3/data/securitiesSummary"
 	epDataMasterData        = "/api/v3/data/masterdata"
 	epDataCorporateActions  = "/api/v3/data/corporateActions"
+	epDataFile              = "/api/v3/data/file"
 
 	// corporateActions: one request spans at most 5 days; pageSize must be one of
 	// corporateActionsPageSizes; language is one of corporateActionsLanguages.
@@ -42,13 +44,20 @@ const (
 		"request 1d bars and aggregate them client-side instead"
 )
 
-// ErrNotImplemented is returned by the bulk OHLC download methods: the server has no
-// data/file endpoint yet (its final response shape is undecided).
+// ErrNotImplemented was returned by the removed DownloadOHLC1Minute and DownloadOHLC1Day. The
+// variable stays so code that refers to it still compiles; the SDK no longer returns it.
+//
+// Deprecated: no longer returned. It will be removed in the next major version.
 var ErrNotImplemented = errors.New("OHLC download is not implemented yet")
 
 // Service provides market data operations.
 type Service struct {
 	rest *transport.RestClient
+
+	// now and sleep are injection points for tests of the file download (the clock that decides
+	// "today" in Vietnam, and the wait between retries). nil means time.Now and a real wait.
+	now   func() time.Time
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 func NewService(rest *transport.RestClient) *Service {
@@ -58,9 +67,16 @@ func NewService(rest *transport.RestClient) *Service {
 // rowsOf returns the rows of a list response. The REST client wraps a bare JSON array as
 // {"data": [...]}; the server answers an empty result with HTTP 200 and {"code": 204} (an
 // object, not []), which maps to no rows rather than a parse error.
+//
+// A body that is an object with a "code" other than 200 or 204 is an API error even when it also
+// carries "data" (see requireSuccessCode). An object with no "code" at all keeps its old meaning:
+// its "data" rows, or no rows.
 func rowsOf(data map[string]interface{}, what string) ([]interface{}, error) {
 	if data == nil || util.IsNoContent(data) {
 		return nil, nil
+	}
+	if err := requireSuccessCode(data, what); err != nil {
+		return nil, err
 	}
 	rows, present := data["data"]
 	if !present || rows == nil {
@@ -71,6 +87,37 @@ func rowsOf(data map[string]interface{}, what string) ([]interface{}, error) {
 		return nil, ssi.NewAPIError("Unexpected response format while reading "+what, "", 0, nil)
 	}
 	return list, nil
+}
+
+// maxErrorCodeLen bounds the server code copied into an APIError.
+const maxErrorCodeLen = 32
+
+// requireSuccessCode fails closed on a body whose "code" is present (not null) but, once
+// converted to text and trimmed, is neither 200 nor 204: a number, a string, or any other JSON
+// type (true, [200], {} all fail). The usual {"code", "msg"} failure is turned into an error by
+// the transport before it gets here; this covers a failure body that has no msg/message. The
+// error carries only the code (blank when it is long or not printable ASCII), never the body,
+// so no rows or other server data end up in the error.
+func requireSuccessCode(data map[string]interface{}, what string) error {
+	c, present := data["code"]
+	if !present || c == nil {
+		return nil
+	}
+	text := strings.TrimSpace(util.ToStr(c))
+	if text == "200" || text == "204" {
+		return nil
+	}
+	code := text
+	if len(code) > maxErrorCodeLen {
+		code = ""
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < 0x20 || code[i] > 0x7e {
+			code = ""
+			break
+		}
+	}
+	return ssi.NewAPIError("Error code in response while reading "+what, code, 0, nil)
 }
 
 // pagesCount is the total pages of a paginated response (pagesCount, falling back to pageCount).
@@ -266,20 +313,6 @@ func (s *Service) GetOHLCAll(symbol string, tf Timeframe, q OHLCQuery) ([]OHLCDa
 	return bars, nil
 }
 
-// DownloadOHLC1Minute is not implemented: the server has no data/file endpoint yet.
-//
-// Deprecated: use GetOHLCAll or IterOHLC.
-func (s *Service) DownloadOHLC1Minute(symbol string) ([]OHLCData, error) {
-	return nil, ErrNotImplemented
-}
-
-// DownloadOHLC1Day is not implemented: the server has no data/file endpoint yet.
-//
-// Deprecated: use GetOHLCAll or IterOHLC.
-func (s *Service) DownloadOHLC1Day(symbol string) ([]OHLCData, error) {
-	return nil, ErrNotImplemented
-}
-
 func (s *Service) historical(symbol, fromDate, toDate string, tf Timeframe, page, size int) ([]OHLCData, error) {
 	if err := ssi.RequireNonEmpty(fromDate, "fromDate"); err != nil {
 		return nil, err
@@ -419,6 +452,14 @@ func (s *Service) getIndexSummary(index string, board *Board, tradingDate string
 	return MarketIndexSummaryFromList(rows), nil
 }
 
+// requireIndexSummaryDate checks the trading date the way the server does (Data API
+// IndexSummaryValidator: a real date written yyyy/MM/dd, error 400213), so a wrong date fails here
+// and no request is sent. A year before 0001 is refused too, as the server does.
+func requireIndexSummaryDate(tradingDate string) error {
+	_, err := ssi.ParseDateArg(tradingDate, "tradingDate", false, false)
+	return err
+}
+
 func firstSummary(list []MarketIndexSummary) *MarketIndexSummary {
 	if len(list) == 0 {
 		return nil
@@ -446,6 +487,9 @@ func (s *Service) GetIndexSummaryHistorical(index, tradingDate string) (*MarketI
 	if err := ssi.RequireNonEmpty(tradingDate, "tradingDate"); err != nil {
 		return nil, err
 	}
+	if err := requireIndexSummaryDate(tradingDate); err != nil {
+		return nil, err
+	}
 	list, err := s.getIndexSummary(index, nil, tradingDate)
 	if err != nil {
 		return nil, err
@@ -471,6 +515,9 @@ func (s *Service) GetBoardSummaryHistorical(board Board, tradingDate string) (*M
 		return nil, err
 	}
 	if err := ssi.RequireNonEmpty(tradingDate, "tradingDate"); err != nil {
+		return nil, err
+	}
+	if err := requireIndexSummaryDate(tradingDate); err != nil {
 		return nil, err
 	}
 	list, err := s.getIndexSummary("", &board, tradingDate)

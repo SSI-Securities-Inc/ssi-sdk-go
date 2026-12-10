@@ -25,6 +25,10 @@ const (
 	StreamingTypeOrder      StreamingType = "orderEvent"
 	StreamingTypeOrderMatch StreamingType = "orderMatchEvent"
 	StreamingTypePortfolio  StreamingType = "clientPortfolioEvent"
+	// StreamingTypeFCOOrder is the eventType of an FCO (conditional order) update. It is only the
+	// name of the value: ParseTradingMessage matches the literal "fcoEvent" and the Type field of
+	// FCOOrderUpdateMessage is the FCO order type, not this value.
+	StreamingTypeFCOOrder StreamingType = "fcoEvent"
 )
 
 type DataTopic string

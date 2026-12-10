@@ -563,7 +563,7 @@ func (s *Service) getFcoList(req *FCOListRequest) (*FCOListResponse, error) {
 		return nil, err
 	}
 	if req.FromDate != "" && req.ToDate != "" {
-		if err := ssi.RequireDateRange(req.FromDate, req.ToDate, true, false, 0); err != nil {
+		if err := ssi.RequireDateRange(req.FromDate, req.ToDate, false, false, 0); err != nil {
 			return nil, err
 		}
 	} else {
@@ -571,7 +571,7 @@ func (s *Service) getFcoList(req *FCOListRequest) (*FCOListResponse, error) {
 			if v == "" {
 				continue
 			}
-			if _, err := ssi.ParseDateArg(v, name, true, false); err != nil {
+			if _, err := ssi.ParseDateArg(v, name, false, false); err != nil {
 				return nil, err
 			}
 		}
@@ -606,7 +606,10 @@ func (s *Service) GetFcoByStatuses(accountNo string, statuses []FCOStatus, pageI
 	return s.getFcoList(&FCOListRequest{AccountNo: accountNo, ProcessStatus: statuses, PageIndex: pageIndex, PageSize: pageSize})
 }
 
-// GetFcoByDate lists FCOs in a range ("YYYY/MM/DD HH:MM:SS", or a bare "YYYY/MM/DD").
+// GetFcoByDate lists FCOs in a range of DATES: fromDate and toDate are "YYYY/MM/DD" only. A value
+// that carries a time ("YYYY/MM/DD HH:MM:SS") is refused with a ValidationError before any request
+// is sent (the server rejects it with 400213 anyway) and the time is never cut silently. Leave a
+// bound empty for no filter on that side. Creating an FCO still needs the time.
 func (s *Service) GetFcoByDate(accountNo, fromDate, toDate string, pageIndex, pageSize int) (*FCOListResponse, error) {
 	return s.getFcoList(&FCOListRequest{AccountNo: accountNo, FromDate: fromDate, ToDate: toDate, PageIndex: pageIndex, PageSize: pageSize})
 }

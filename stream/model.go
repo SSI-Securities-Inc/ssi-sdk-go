@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -174,6 +175,10 @@ func IndexTickMessageFromMap(data map[string]interface{}) *IndexTickMessage {
 }
 
 // IntervalMessage is a real-time trade interval (OHLCV candle).
+//
+// Type is always DataTypeTrade, including the candles of an index (trade.index.<code>@1m and
+// @5m): it is not derived from the topic, so use the topic to tell an index candle from a stock
+// candle.
 type IntervalMessage struct {
 	Type         DataType
 	IntervalTime string
@@ -411,8 +416,13 @@ func orderStatusOf(v interface{}) trading.OrderStatus {
 //
 // The price of an ATO/ATC/MP order is a word, so Price is 0 and PriceText holds the word then
 // (same for AvgPrice). Besides the usual cycle an order can report PD (accepted, not yet at the
-// exchange) and RJ (rejected by the server itself, with ErrorCode). An unknown Side, OrderType or
-// Status is kept as its raw string; an absent one is "".
+// exchange) and RJ (rejected by the server itself). An unknown Side, OrderType or Status is kept
+// as its raw string; an absent one is "".
+//
+// Message is always the server's rejectReason (the same text as RejectReason); it never falls back
+// to errorMessage. The text of the server's errorMessage field is in ErrorMessage: read both when
+// handling a rejection. ErrorCode is read from the errorCode field, which the server currently
+// leaves empty: use RejectReason and ErrorMessage for the reason, not ErrorCode.
 type OrderStatusMessage struct {
 	Type            StreamingType
 	AccountNo       string
@@ -523,6 +533,11 @@ type PortfolioMessage struct {
 	FloatingPL   *float64
 	TradingPL    *float64
 	PositionType string
+	// NotifyID and ConnectionID come from the server's event envelope, as in OrderStatusMessage
+	// and OrderMatchMessage. Both are empty when the key is missing or null (ConnectionID is
+	// often empty).
+	NotifyID     string
+	ConnectionID string
 }
 
 func PortfolioMessageFromMap(data map[string]interface{}) *PortfolioMessage {
@@ -543,6 +558,8 @@ func PortfolioMessageFromMap(data map[string]interface{}) *PortfolioMessage {
 		FloatingPL:   util.ToOptFloat64(data["floatingPL"]),
 		TradingPL:    util.ToOptFloat64(data["tradingPL"]),
 		PositionType: util.ToStr(data["positionType"]),
+		NotifyID:     util.ToStr(data["notifyId"]),
+		ConnectionID: util.ToStr(data["connectionId"]),
 	}
 }
 
@@ -587,6 +604,18 @@ func FCOOrderUpdateMessageFromMap(data map[string]interface{}) *FCOOrderUpdateMe
 		Type:            common.Type,
 	}
 }
+
+// String lists every field except Username, which the server sends as "username" and which
+// identifies a person: printing a message (%v, %+v, %s, Sprint, log lines) does not expose it.
+// Username is still readable as a field. AccountNo is printed as before.
+func (m FCOOrderUpdateMessage) String() string {
+	return fmt.Sprintf("FCOOrderUpdateMessage{FCOID:%s ProcessStatus:%v MatchedQuantity:%d IsPlaceOrder:%t Symbol:%s Quantity:%d Price:%s AccountNo:%s UpdatedTime:%s Status:%s Message:%s EventType:%s Type:%v}",
+		m.FCOID, m.ProcessStatus, m.MatchedQuantity, m.IsPlaceOrder, m.Symbol, m.Quantity, m.Price,
+		m.AccountNo, m.UpdatedTime, m.Status, m.Message, m.EventType, m.Type)
+}
+
+// GoString does the same for %#v.
+func (m FCOOrderUpdateMessage) GoString() string { return m.String() }
 
 func payload(msg map[string]interface{}) map[string]interface{} {
 	data, _ := msg["data"].(map[string]interface{})

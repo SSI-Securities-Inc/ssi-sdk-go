@@ -107,15 +107,18 @@ func (b *PayloadBuilder) FCOListParams(req *FCOListRequest) (map[string]interfac
 	return params, nil
 }
 
+// checkFCOListDates accepts only "YYYY/MM/DD" for fco.list (REST and WebSocket): the server rejects a
+// date with a time (400213), so the SDK refuses it first instead of cutting the time silently.
+// An empty bound means no filter on that side.
 func checkFCOListDates(req *FCOListRequest) error {
 	if req.FromDate != "" && req.ToDate != "" {
-		return ssi.RequireDateRange(req.FromDate, req.ToDate, true, false, 0)
+		return ssi.RequireDateRange(req.FromDate, req.ToDate, false, false, 0)
 	}
 	for name, v := range map[string]string{"from": req.FromDate, "to": req.ToDate} {
 		if v == "" {
 			continue
 		}
-		if _, err := ssi.ParseDateArg(v, name, true, false); err != nil {
+		if _, err := ssi.ParseDateArg(v, name, false, false); err != nil {
 			return err
 		}
 	}

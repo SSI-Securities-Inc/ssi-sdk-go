@@ -8,6 +8,7 @@ import (
 	"github.com/SSI-Securities-Inc/ssi-sdk-go/v3/internal/util"
 	"github.com/SSI-Securities-Inc/ssi-sdk-go/v3/stream"
 	"github.com/SSI-Securities-Inc/ssi-sdk-go/v3/trading"
+	"github.com/SSI-Securities-Inc/ssi-sdk-go/v3/transport"
 )
 
 // Service is order entry and queries over the trading WebSocket.
@@ -39,6 +40,16 @@ func NewService(client *Client, cfg *ssi.Config) *Service {
 // Client is the underlying socket client: set SetOnEvent to receive events and acks that carry no
 // command id, and read RateLimit.
 func (s *Service) Client() *Client { return s.ws }
+
+// SetOnClose sets the callback that receives the close code and reason each time the server ends
+// the socket or the connection drops (code 1006 when there was no close frame); nil clears it. It
+// is called once per closed socket and not when you Close the service yourself. The reason is
+// text from the server for people and logs, not a contract. See Client.SetOnClose.
+func (s *Service) SetOnClose(callback func(transport.CloseInfo)) { s.ws.SetOnClose(callback) }
+
+// LastCloseInfo is how the latest socket was closed by the server (or dropped); nil before the
+// first such close and after a new Connect.
+func (s *Service) LastCloseInfo() *transport.CloseInfo { return s.ws.LastCloseInfo() }
 
 // Close closes the socket and wakes any waiting request (call it when you are done).
 func (s *Service) Close() { s.ws.Close() }
@@ -123,6 +134,60 @@ func (s *Service) BatchCancelOrders(ctx context.Context, orders []trading.BatchC
 	return s.sendText(ctx, "order.batchCancel", text)
 }
 
+// PlaceBatchOrders is BatchNewOrders with a typed result: the same validated frame (order.batchNew),
+// sent once, never retried, and result.results parsed into the REST model (BatchRequestID, then one
+// BatchOrderResult per order in request order: ClientRequestID, Status, Success, OrderID...).
+//
+// Success = true on a WS batch only means the server accepted that order into the batch; the final
+// outcome of each order arrives on the order.<account> event stream. Success is true only when
+// the server sent the JSON boolean true (the string "true", 1 or a missing key are false). A missing,
+// null or malformed result / results gives an empty Results, never an error. BatchNewOrders keeps
+// returning the raw frame.
+func (s *Service) PlaceBatchOrders(ctx context.Context, orders []trading.BatchPlaceOrderItem) (*trading.BatchOrderResponse, error) {
+	resp, err := s.BatchNewOrders(ctx, orders)
+	if err != nil {
+		return nil, err
+	}
+	return batchResponseFromResult(resp.Result), nil
+}
+
+// CancelBatchOrders is BatchCancelOrders with a typed result (order.batchCancel): the same frame,
+// sent once and never retried, result.results parsed into the REST model (items also carry
+// ClientCancelID and OrderID). Success semantics are those of PlaceBatchOrders: true only for the
+// JSON boolean true, and it only means the cancel was accepted; the outcome arrives on the
+// order.<account> stream. BatchCancelOrders keeps returning the raw frame.
+func (s *Service) CancelBatchOrders(ctx context.Context, orders []trading.BatchCancelOrderItem) (*trading.BatchOrderResponse, error) {
+	resp, err := s.BatchCancelOrders(ctx, orders)
+	if err != nil {
+		return nil, err
+	}
+	return batchResponseFromResult(resp.Result), nil
+}
+
+// batchResponseFromResult parses a WS batch result leniently. The REST parser reads success with
+// util.ToBool (accepts "true", "1", numbers), which is too loose here, so success is re-read from
+// the raw item and is true only for the JSON boolean true. Items that are not objects are skipped,
+// exactly as the REST parser skips them, so the two lists stay aligned.
+func batchResponseFromResult(result interface{}) *trading.BatchOrderResponse {
+	data := asMap(result)
+	res := trading.BatchOrderResponseFromMap(data)
+	raw, _ := data["results"].([]interface{})
+	i := 0
+	for _, item := range raw {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if i >= len(res.Results) {
+			break
+		}
+		b, isBool := m["success"].(bool)
+		res.Results[i].Success = isBool && b
+		i++
+	}
+	return res
+}
+
 // ── FCO ──────────────────────────────────────────────────────────────────────
 
 // PlaceFCO places a conditional order (fco.place) from the same params types as REST
@@ -154,7 +219,7 @@ func (s *Service) CancelFCO(ctx context.Context, fcoID, code string) (*trading.F
 }
 
 // ListFCO lists conditional orders (fco.list). Result holds the page (data, pagesCount...).
-// req.ProcessStatus takes at most one status.
+// req.ProcessStatus takes at most one status. req.FromDate/ToDate are dates only (yyyy/MM/dd).
 func (s *Service) ListFCO(ctx context.Context, req *trading.FCOListRequest) (*Response, error) {
 	params, err := s.build.FCOListParams(req)
 	if err != nil {
@@ -228,6 +293,31 @@ func (s *Service) SubscribePortfolioEvents(accountNo string) error {
 	return s.subscribeAccount("portfolio", accountNo, true)
 }
 
+// SubscribeOrderEventsWithAck is SubscribeOrderEvents that waits for the server's ack and returns
+// it: see Client.SubscribeWithAck for the results, the errors (status "error" and an unknown
+// status: *ssi.TradingWSError "SUBSCRIBE_ERROR"; timeout or closed socket: *ssi.WebSocketError;
+// ctx: ctx.Err()), the timeout option (WithAckTimeoutMs), and the limits. The categories come from
+// the text of the ack, only the count is known for a refused topic, and no topic name is returned.
+// The account is checked like SubscribeOrderEvents (one account, no wildcard or list) before
+// anything is sent.
+func (s *Service) SubscribeOrderEventsWithAck(ctx context.Context, accountNo string, opts ...AckOption) (*SubscribeAckResult, error) {
+	return s.subscribeAccountWithAck(ctx, "order", accountNo, opts)
+}
+
+// SubscribePortfolioEventsWithAck is SubscribePortfolioEvents that waits for the server's ack: see
+// SubscribeOrderEventsWithAck.
+func (s *Service) SubscribePortfolioEventsWithAck(ctx context.Context, accountNo string, opts ...AckOption) (*SubscribeAckResult, error) {
+	return s.subscribeAccountWithAck(ctx, "portfolio", accountNo, opts)
+}
+
+func (s *Service) subscribeAccountWithAck(ctx context.Context, kind, accountNo string, opts []AckOption) (*SubscribeAckResult, error) {
+	topic, err := accountTopic(kind, accountNo)
+	if err != nil {
+		return nil, err
+	}
+	return s.ws.SubscribeWithAck(ctx, "TRADING", []string{topic}, opts...)
+}
+
 // UnsubscribePortfolioEvents removes a SubscribePortfolioEvents subscription.
 func (s *Service) UnsubscribePortfolioEvents(accountNo string) error {
 	return s.subscribeAccount("portfolio", accountNo, false)
@@ -297,11 +387,12 @@ func (s *Service) QueryPPMMRAccount(ctx context.Context, accountNo string) (*Res
 	return s.ws.Request(ctx, "query.ppmmrAccount", map[string]interface{}{"accountNo": accountNo})
 }
 
-// OrderBookQuery filters query.orderBook. Empty / zero fields are omitted.
+// OrderBookQuery filters query.orderBook. AccountNo, FromDate and ToDate are REQUIRED; the other
+// empty / zero fields are omitted.
 type OrderBookQuery struct {
 	AccountNo   string
-	FromDate    string // "YYYY/MM/DD"
-	ToDate      string // "YYYY/MM/DD", not before FromDate
+	FromDate    string // REQUIRED, "YYYY/MM/DD" (date only, no time)
+	ToDate      string // REQUIRED, "YYYY/MM/DD", not before FromDate
 	Symbol      string
 	OrderStatus trading.OrderStatus
 	PageIndex   int // 1-based
@@ -310,25 +401,25 @@ type OrderBookQuery struct {
 
 // QueryOrderBook returns the order book of an account (query.orderBook, scope
 // tradingws:orderBook:get).
+//
+// AccountNo, FromDate and ToDate are REQUIRED: the server rejects a request without a from or
+// to date. A missing, empty or blank FromDate / ToDate (and a malformed or backwards range) makes
+// this return an *ssi.ValidationError at once, before anything is sent; it does not wait for the
+// server's 400004. Dates are "YYYY/MM/DD" only (no time of day).
 func (s *Service) QueryOrderBook(ctx context.Context, q OrderBookQuery) (*Response, error) {
 	if err := ssi.RequireNonEmpty(q.AccountNo, "accountNo"); err != nil {
 		return nil, err
 	}
-	params := map[string]interface{}{"accountNo": q.AccountNo}
-	if q.FromDate != "" && q.ToDate != "" {
-		if err := ssi.RequireDateRange(q.FromDate, q.ToDate, false, false, 0); err != nil {
-			return nil, err
-		}
+	if err := ssi.RequireNonEmpty(q.FromDate, "from"); err != nil {
+		return nil, err
 	}
-	for _, kv := range [...]struct{ key, value string }{{"from", q.FromDate}, {"to", q.ToDate}} {
-		if kv.value == "" {
-			continue
-		}
-		if _, err := ssi.ParseDateArg(kv.value, kv.key, false, false); err != nil {
-			return nil, err
-		}
-		params[kv.key] = kv.value
+	if err := ssi.RequireNonEmpty(q.ToDate, "to"); err != nil {
+		return nil, err
 	}
+	if err := ssi.RequireDateRange(q.FromDate, q.ToDate, false, false, 0); err != nil {
+		return nil, err
+	}
+	params := map[string]interface{}{"accountNo": q.AccountNo, "from": q.FromDate, "to": q.ToDate}
 	if q.Symbol != "" {
 		params["symbol"] = q.Symbol
 	}

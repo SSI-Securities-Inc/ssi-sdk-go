@@ -1,11 +1,53 @@
 package market
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/SSI-Securities-Inc/ssi-sdk-go/v3/internal/util"
 )
+
+// rawNumber returns a price/value exactly as the server sent it, for the "...Raw" companion
+// fields. A string stays byte-for-byte as sent (no trimming, no parsing). A JSON number is
+// returned as plain digits (no exponent): a json.Number keeps its digits, and a float64 is
+// written with the shortest digits that round-trip it. A missing or null value, or one that is
+// not a number or string, is "".
+//
+// The REST client decodes a JSON number into float64 before it gets here, so a number's digits
+// beyond float64 precision cannot be recovered at this layer. The Data API sends these fields as
+// strings (only the master data endpoint sends numbers), so the string path is the exact one.
+func rawNumber(v interface{}) string {
+	switch val := v.(type) {
+	case string:
+		return val
+	case json.Number:
+		return val.String()
+	case float64:
+		return rawFloat(val)
+	case int:
+		return strconv.FormatInt(int64(val), 10)
+	case int32:
+		return strconv.FormatInt(int64(val), 10)
+	case int64:
+		return strconv.FormatInt(val, 10)
+	case uint:
+		return strconv.FormatUint(uint64(val), 10)
+	case uint64:
+		return strconv.FormatUint(val, 10)
+	}
+	return ""
+}
+
+func rawFloat(f float64) string {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return ""
+	}
+	return strconv.FormatFloat(f, 'f', -1, 64)
+}
 
 // normalizeBoard parses a board leniently: a known value becomes its Board, an unknown one is
 // kept as the raw string. ok is false for an empty value.
@@ -51,8 +93,7 @@ func rowMaps(data []interface{}) []map[string]interface{} {
 
 // DownloadDataRequest is a bulk download data request.
 //
-// Deprecated: the server has no data/file endpoint yet and its final response shape is
-// undecided, so nothing uses this model.
+// Deprecated: nothing uses this model. Use the DownloadOHLC* methods, which return []OHLCFile.
 type DownloadDataRequest struct {
 	Symbol    string    `json:"symbol"`
 	Timeframe Timeframe `json:"timeFrame"`
@@ -107,6 +148,11 @@ func (r *OHLCRequest) ToMap() map[string]string {
 }
 
 // OHLCData is an OHLC data result.
+//
+// The float64 price/value fields are approximate: the server sends decimal numbers as strings
+// and float64 cannot hold every one exactly. For exact decimal work use the matching ...Raw
+// string (the text exactly as the server sent it, "" when missing or null) and parse it with a
+// decimal library of your choice.
 type OHLCData struct {
 	Symbol string `json:"symbol"`
 	// TradingDate is the date as the server formats it (varies by endpoint).
@@ -117,6 +163,41 @@ type OHLCData struct {
 	ClosePrice  float64 `json:"close"`
 	Volume      int     `json:"volume"`
 	Value       float64 `json:"value"`
+
+	// Raw values as the server sent them (wire fields open, high, low, close, value).
+	OpenPriceRaw  string `json:"-"`
+	HighPriceRaw  string `json:"-"`
+	LowPriceRaw   string `json:"-"`
+	ClosePriceRaw string `json:"-"`
+	ValueRaw      string `json:"-"`
+
+	// VolumeRaw is the volume exactly as the server sent it (wire field volume). The server
+	// formats it as a decimal (up to 10 decimal digits), so it can have a fraction; the int
+	// Volume above drops the fraction (toward zero) and is approximate beyond 2^53.
+	VolumeRaw string `json:"-"`
+}
+
+// OHLCFile is one Parquet file written (or found already there) by a DownloadOHLC* method.
+//
+// The file is exactly what the server sent. It covers the whole PeriodStart..PeriodEnd, which is
+// wider than the range you asked for (a 1m file is a Monday-Sunday week, a 15m file a calendar
+// month, the 1d file all of the symbol's history), so filter the rows yourself. The SDK does not
+// read Parquet. It holds no download link, token or header.
+type OHLCFile struct {
+	// Path is the absolute path of the file, inside the destination directory.
+	Path   string `json:"path"`
+	Symbol string `json:"symbol"`
+	// Timeframe is 1m, 15m or 1d (DownloadOHLCDailyHistory).
+	Timeframe Timeframe `json:"timeframe"`
+	// PeriodStart and PeriodEnd are the first and last day the file covers (UTC midnight, date
+	// only). Both are nil for the 1d file, which has no period.
+	PeriodStart *time.Time `json:"periodStart"`
+	PeriodEnd   *time.Time `json:"periodEnd"`
+	// SizeBytes is the bytes written, or the size of the file that was already there.
+	SizeBytes int64 `json:"sizeBytes"`
+	// AlreadyExisted is true when the file was already there and overwrite was off, so nothing was
+	// downloaded; false when it was downloaded (also when it replaced an older file).
+	AlreadyExisted bool `json:"alreadyExisted"`
 }
 
 func OHLCDataFromList(data []interface{}) []OHLCData {
@@ -131,6 +212,14 @@ func OHLCDataFromList(data []interface{}) []OHLCData {
 			ClosePrice:  util.ToFloat64(m["close"]),
 			Volume:      util.ToInt(m["volume"]),
 			Value:       util.ToFloat64(m["value"]),
+
+			OpenPriceRaw:  rawNumber(m["open"]),
+			HighPriceRaw:  rawNumber(m["high"]),
+			LowPriceRaw:   rawNumber(m["low"]),
+			ClosePriceRaw: rawNumber(m["close"]),
+			ValueRaw:      rawNumber(m["value"]),
+
+			VolumeRaw: rawNumber(m["volume"]),
 		})
 	}
 	return result
@@ -194,6 +283,9 @@ func (r *MarketIndexSummaryRequest) ToMap() map[string]string {
 
 // MarketIndexSummary is market index summary information. The foreign-trading fields are nil
 // when the server omits them.
+//
+// The float64 value fields are approximate (see OHLCData): for exact decimal work use the
+// matching ...Raw string, the text exactly as the server sent it ("" when missing or null).
 type MarketIndexSummary struct {
 	TradingDate        string  `json:"tradingDate"`
 	TotalTrade         int     `json:"totalTrade"`
@@ -221,6 +313,23 @@ type MarketIndexSummary struct {
 	TotalSellForeignValue     *float64 `json:"totalSellForeignValue,omitempty"`
 	NetPurchasesForeignVolume *float64 `json:"netPurchasesForeignVolume,omitempty"`
 	NetPurchasesForeignValue  *float64 `json:"netPurchasesForeignValue,omitempty"`
+
+	// Raw values as the server sent them. Each one is the wire field named in the json tag of its
+	// float64 field (IndexChangePercentRaw is indexChangePercentage).
+	TotalTradeValueRaw           string `json:"-"`
+	TotalMatchValueRaw           string `json:"-"`
+	TotalDealValueRaw            string `json:"-"`
+	IndexChangeRaw               string `json:"-"`
+	IndexChangePercentRaw        string `json:"-"`
+	IndexValueRaw                string `json:"-"`
+	TotalPropBuyValueRaw         string `json:"-"`
+	TotalPropSellValueRaw        string `json:"-"`
+	TotalBuyForeignRaw           string `json:"-"`
+	TotalBuyForeignValueRaw      string `json:"-"`
+	TotalSellForeignRaw          string `json:"-"`
+	TotalSellForeignValueRaw     string `json:"-"`
+	NetPurchasesForeignVolumeRaw string `json:"-"`
+	NetPurchasesForeignValueRaw  string `json:"-"`
 }
 
 func MarketIndexSummaryFromList(data []interface{}) []MarketIndexSummary {
@@ -253,6 +362,21 @@ func MarketIndexSummaryFromList(data []interface{}) []MarketIndexSummary {
 			TotalSellForeignValue:     util.ToOptFloat64(m["totalSellForeignValue"]),
 			NetPurchasesForeignVolume: util.ToOptFloat64(m["netPurchasesForeignVolume"]),
 			NetPurchasesForeignValue:  util.ToOptFloat64(m["netPurchasesForeignValue"]),
+
+			TotalTradeValueRaw:           rawNumber(m["totalTradeValue"]),
+			TotalMatchValueRaw:           rawNumber(m["totalMatchValue"]),
+			TotalDealValueRaw:            rawNumber(m["totalDealValue"]),
+			IndexChangeRaw:               rawNumber(m["indexChange"]),
+			IndexChangePercentRaw:        rawNumber(m["indexChangePercentage"]),
+			IndexValueRaw:                rawNumber(m["indexValue"]),
+			TotalPropBuyValueRaw:         rawNumber(m["totalPropBuyValue"]),
+			TotalPropSellValueRaw:        rawNumber(m["totalPropSellValue"]),
+			TotalBuyForeignRaw:           rawNumber(m["totalBuyForeign"]),
+			TotalBuyForeignValueRaw:      rawNumber(m["totalBuyForeignValue"]),
+			TotalSellForeignRaw:          rawNumber(m["totalSellForeign"]),
+			TotalSellForeignValueRaw:     rawNumber(m["totalSellForeignValue"]),
+			NetPurchasesForeignVolumeRaw: rawNumber(m["netPurchasesForeignVolume"]),
+			NetPurchasesForeignValueRaw:  rawNumber(m["netPurchasesForeignValue"]),
 		})
 	}
 	return result
@@ -281,9 +405,15 @@ func (r *SecuritiesInfoRequest) ToMap() map[string]string {
 
 // SecuritiesInfo is securities information. A numeric field the server omits or leaves empty
 // is nil (not 0), and an empty text/date field is nil.
+//
+// The *float64 price/ratio fields are approximate (see OHLCData): for exact decimal work use the
+// matching ...Raw string, the text exactly as the server sent it ("" when missing or null).
 type SecuritiesInfo struct {
-	Symbol             string   `json:"symbol"`
-	Board              *Board   `json:"board,omitempty"`
+	Symbol string `json:"symbol"`
+	Board  *Board `json:"board,omitempty"`
+	// Deprecated: server does not send this field (the securities-by-board response has no
+	// index), so it is always "". It is kept for compatibility and will be removed in a major
+	// release.
 	Index              string   `json:"index,omitempty"`
 	SymbolNameVi       string   `json:"symbolNameVi,omitempty"`
 	SymbolNameEn       string   `json:"symbolNameEn,omitempty"`
@@ -302,6 +432,15 @@ type SecuritiesInfo struct {
 	OpenInterest       *float64 `json:"openInterest,omitempty"`
 	SettlementPrice    *float64 `json:"settlementPrice,omitempty"`
 	StockType          *string  `json:"stockType,omitempty"`
+
+	// Raw values as the server sent them (wire fields cwExercisePrice, cwExecutionRatio, iIndex,
+	// iNav, openInterest, settlementPrice).
+	CWExercisePriceRaw  string `json:"-"`
+	CWExecutionRatioRaw string `json:"-"`
+	IIndexRaw           string `json:"-"`
+	INAVRaw             string `json:"-"`
+	OpenInterestRaw     string `json:"-"`
+	SettlementPriceRaw  string `json:"-"`
 }
 
 func SecuritiesInfoFromList(data []interface{}) []SecuritiesInfo {
@@ -328,6 +467,13 @@ func SecuritiesInfoFromList(data []interface{}) []SecuritiesInfo {
 			OpenInterest:       util.ToOptFloat64(m["openInterest"]),
 			SettlementPrice:    util.ToOptFloat64(m["settlementPrice"]),
 			StockType:          blankToNil(m["stockType"]),
+
+			CWExercisePriceRaw:  rawNumber(m["cwExercisePrice"]),
+			CWExecutionRatioRaw: rawNumber(m["cwExecutionRatio"]),
+			IIndexRaw:           rawNumber(m["iIndex"]),
+			INAVRaw:             rawNumber(m["iNav"]),
+			OpenInterestRaw:     rawNumber(m["openInterest"]),
+			SettlementPriceRaw:  rawNumber(m["settlementPrice"]),
 		})
 	}
 	return result
@@ -361,35 +507,66 @@ func (r *SecuritiesSummaryRequest) ToMap() map[string]string {
 
 // SecuritiesSummary is securities summary information. Ceiling, Floor and RefPrice are nil
 // unless the server sends them (securitiesSummary does not: use GetMasterData).
+//
+// The float64 price/value fields are approximate (see OHLCData): for exact decimal work use the
+// matching ...Raw string, the text exactly as the server sent it ("" when missing or null).
 type SecuritiesSummary struct {
-	Symbol                string   `json:"symbol"`
-	TradingDate           string   `json:"tradingDate"`
-	PriceChange           float64  `json:"priceChange"`
-	PriceChangePercent    float64  `json:"priceChangePercentage"`
-	OpenPrice             float64  `json:"open"`
-	HighPrice             float64  `json:"high"`
-	LowPrice              float64  `json:"low"`
-	ClosePrice            float64  `json:"close"`
-	AveragePrice          float64  `json:"average"`
-	TotalMatch            int      `json:"totalMatch"`
-	TotalMatchValue       float64  `json:"totalMatchValue"`
-	TotalBuy              int      `json:"totalBuy"`
-	TotalTradeBuy         float64  `json:"totalTradeBuy"`
-	TotalSell             int      `json:"totalSell"`
-	TotalTradeSell        float64  `json:"totalTradeSell"`
-	TotalForeignBuy       int      `json:"totalForeignBuy"`
-	TotalForeignBuyValue  float64  `json:"totalForeignBuyValue"`
-	TotalForeignSell      int      `json:"totalForeignSell"`
-	TotalForeignSellValue float64  `json:"totalForeignSellValue"`
-	RemainForeignRoom     int      `json:"remainForeignRoom"`
-	TotalForeignRoom      int      `json:"totalForeignRoom"`
-	TotalDeal             int      `json:"totalDeal"`
-	TotalDealValue        float64  `json:"totalDealValue"`
-	OpenInterest          float64  `json:"openInterest"`
-	SettlementPrice       float64  `json:"settlementPrice"`
-	Ceiling               *float64 `json:"ceiling,omitempty"`
-	Floor                 *float64 `json:"floor,omitempty"`
-	RefPrice              *float64 `json:"refPrice,omitempty"`
+	Symbol                string  `json:"symbol"`
+	TradingDate           string  `json:"tradingDate"`
+	PriceChange           float64 `json:"priceChange"`
+	PriceChangePercent    float64 `json:"priceChangePercentage"`
+	OpenPrice             float64 `json:"open"`
+	HighPrice             float64 `json:"high"`
+	LowPrice              float64 `json:"low"`
+	ClosePrice            float64 `json:"close"`
+	AveragePrice          float64 `json:"average"`
+	TotalMatch            int     `json:"totalMatch"`
+	TotalMatchValue       float64 `json:"totalMatchValue"`
+	TotalBuy              int     `json:"totalBuy"`
+	TotalTradeBuy         float64 `json:"totalTradeBuy"`
+	TotalSell             int     `json:"totalSell"`
+	TotalTradeSell        float64 `json:"totalTradeSell"`
+	TotalForeignBuy       int     `json:"totalForeignBuy"`
+	TotalForeignBuyValue  float64 `json:"totalForeignBuyValue"`
+	TotalForeignSell      int     `json:"totalForeignSell"`
+	TotalForeignSellValue float64 `json:"totalForeignSellValue"`
+	RemainForeignRoom     int     `json:"remainForeignRoom"`
+	TotalForeignRoom      int     `json:"totalForeignRoom"`
+	TotalDeal             int     `json:"totalDeal"`
+	TotalDealValue        float64 `json:"totalDealValue"`
+	OpenInterest          float64 `json:"openInterest"`
+	SettlementPrice       float64 `json:"settlementPrice"`
+	// Deprecated: server does not send this field (securitiesSummary has no ceiling), so it is
+	// always nil. Use GetMasterData for the ceiling price. It is kept for compatibility and will
+	// be removed in a major release.
+	Ceiling *float64 `json:"ceiling,omitempty"`
+	// Deprecated: server does not send this field (securitiesSummary has no floor), so it is
+	// always nil. Use GetMasterData for the floor price. It is kept for compatibility and will
+	// be removed in a major release.
+	Floor *float64 `json:"floor,omitempty"`
+	// Deprecated: server does not send this field (securitiesSummary has no refPrice), so it is
+	// always nil. Use GetMasterData for the reference price. It is kept for compatibility and will
+	// be removed in a major release.
+	RefPrice *float64 `json:"refPrice,omitempty"`
+
+	// Raw values as the server sent them. Each one is the wire field named in the json tag of its
+	// float64 field (PriceChangePercentRaw is priceChangePercentage, the ...PriceRaw fields are
+	// open, high, low, close and average).
+	PriceChangeRaw           string `json:"-"`
+	PriceChangePercentRaw    string `json:"-"`
+	OpenPriceRaw             string `json:"-"`
+	HighPriceRaw             string `json:"-"`
+	LowPriceRaw              string `json:"-"`
+	ClosePriceRaw            string `json:"-"`
+	AveragePriceRaw          string `json:"-"`
+	TotalMatchValueRaw       string `json:"-"`
+	TotalTradeBuyRaw         string `json:"-"`
+	TotalTradeSellRaw        string `json:"-"`
+	TotalForeignBuyValueRaw  string `json:"-"`
+	TotalForeignSellValueRaw string `json:"-"`
+	TotalDealValueRaw        string `json:"-"`
+	OpenInterestRaw          string `json:"-"`
+	SettlementPriceRaw       string `json:"-"`
 }
 
 func SecuritiesSummaryFromList(data []interface{}) []SecuritiesSummary {
@@ -424,6 +601,22 @@ func SecuritiesSummaryFromList(data []interface{}) []SecuritiesSummary {
 			Ceiling:               util.ToOptFloat64(m["ceiling"]),
 			Floor:                 util.ToOptFloat64(m["floor"]),
 			RefPrice:              util.ToOptFloat64(m["refPrice"]),
+
+			PriceChangeRaw:           rawNumber(m["priceChange"]),
+			PriceChangePercentRaw:    rawNumber(m["priceChangePercentage"]),
+			OpenPriceRaw:             rawNumber(m["open"]),
+			HighPriceRaw:             rawNumber(m["high"]),
+			LowPriceRaw:              rawNumber(m["low"]),
+			ClosePriceRaw:            rawNumber(m["close"]),
+			AveragePriceRaw:          rawNumber(m["average"]),
+			TotalMatchValueRaw:       rawNumber(m["totalMatchValue"]),
+			TotalTradeBuyRaw:         rawNumber(m["totalTradeBuy"]),
+			TotalTradeSellRaw:        rawNumber(m["totalTradeSell"]),
+			TotalForeignBuyValueRaw:  rawNumber(m["totalForeignBuyValue"]),
+			TotalForeignSellValueRaw: rawNumber(m["totalForeignSellValue"]),
+			TotalDealValueRaw:        rawNumber(m["totalDealValue"]),
+			OpenInterestRaw:          rawNumber(m["openInterest"]),
+			SettlementPriceRaw:       rawNumber(m["settlementPrice"]),
 		})
 	}
 	return result

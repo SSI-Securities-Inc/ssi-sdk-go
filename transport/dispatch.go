@@ -3,6 +3,8 @@ package transport
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 
 	ssi "github.com/SSI-Securities-Inc/ssi-sdk-go/v3"
@@ -77,10 +79,18 @@ func hasRoute(routes []string, route string) bool {
 	return false
 }
 
+// ackRejectedLimit is the section the server adds when topics were cut by the per-connection
+// subscription limit (100).
+const ackRejectedLimit = "Rejected (subscription limit reached)"
+
+// ackCategories are the refusal sections of a subscribe ack, in the order AckErrorCategory
+// reports them. The limit section is last so error acks classify as they did before it existed.
+var ackCategories = []string{"Denied (account)", "Denied (scope)", "Invalid", ackRejectedLimit}
+
 // AckErrorCategory says why the server refused a request, from an {"status": "error"} ack:
-// "Denied (account)", "Denied (scope)", "Invalid" or "error". It returns "" when the frame is not
-// an error ack. Only the category is returned: the server's text names the topics (and so
-// possibly account numbers), which must not reach a log.
+// "Denied (account)", "Denied (scope)", "Invalid", "Rejected (subscription limit reached)" or
+// "error". It returns "" when the frame is not an error ack. Only the category is returned: the
+// server's text names the topics (and so possibly account numbers), which must not reach a log.
 func AckErrorCategory(message map[string]interface{}) string {
 	if !IsAck(message) || strings.ToLower(fmt.Sprint(message["status"])) != "error" {
 		return ""
@@ -89,12 +99,92 @@ func AckErrorCategory(message map[string]interface{}) string {
 	if v, ok := message["message"]; ok && v != nil {
 		text = strings.ToLower(fmt.Sprint(v))
 	}
-	for _, category := range []string{"Denied (account)", "Denied (scope)", "Invalid"} {
+	for _, category := range ackCategories {
 		if strings.Contains(text, strings.ToLower(category)) {
 			return category
 		}
 	}
 	return "error"
+}
+
+// asciiLower lower-cases ASCII letters only, so byte offsets in the result are the same as in
+// the input (strings.ToLower can change the length of some non-ASCII text).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// ackPartialRejection summarises a subscribe/unsubscribe ack whose status is "ok" but whose
+// message says part of it was refused (sections ". Invalid: ...", ". Denied (scope): ...",
+// ". Denied (account): ...", ". Rejected (subscription limit reached): N topic(s)"). It returns
+// "" when the frame is not an ok ack or nothing was refused. The summary has categories and
+// counts only (for example "Invalid x2, Rejected (subscription limit reached) x1 (total 3)"):
+// the server's text names the topics, and so possibly account numbers, and must not reach a log.
+func ackPartialRejection(message map[string]interface{}) string {
+	if !IsAck(message) || strings.ToLower(fmt.Sprint(message["status"])) != "ok" {
+		return ""
+	}
+	raw, ok := message["message"].(string)
+	if !ok || raw == "" {
+		return ""
+	}
+	text := asciiLower(raw)
+
+	type section struct {
+		category string
+		start    int // where ". <category>:" begins
+		detail   int // where the detail text begins
+	}
+	var found []section
+	for _, category := range ackCategories {
+		marker := ". " + asciiLower(category) + ":"
+		if at := strings.Index(text, marker); at >= 0 {
+			found = append(found, section{category, at, at + len(marker)})
+		}
+	}
+	if len(found) == 0 {
+		return ""
+	}
+	sort.Slice(found, func(i, j int) bool { return found[i].start < found[j].start })
+
+	parts := make([]string, 0, len(found))
+	total := 0
+	for i, s := range found {
+		end := len(raw)
+		if i+1 < len(found) {
+			end = found[i+1].start
+		}
+		detail := strings.TrimSpace(raw[s.detail:end])
+		count := 1
+		if s.category == ackRejectedLimit {
+			// "<n> topic(s)": read only the leading number.
+			digits := 0
+			for digits < len(detail) && digits < 9 && detail[digits] >= '0' && detail[digits] <= '9' {
+				digits++
+			}
+			if n, err := strconv.Atoi(detail[:digits]); err == nil && n > 0 {
+				count = n
+			}
+		} else {
+			count = 0
+			for _, item := range strings.Split(detail, ",") {
+				if strings.TrimSpace(item) != "" {
+					count++
+				}
+			}
+			if count < 1 {
+				count = 1
+			}
+		}
+		total += count
+		parts = append(parts, fmt.Sprintf("%s x%d", s.category, count))
+	}
+	return fmt.Sprintf("%s (total %d)", strings.Join(parts, ", "), total)
 }
 
 func topicsOf(value interface{}) ([]string, bool) {
@@ -132,9 +222,11 @@ func encodedLen(data map[string]interface{}) int {
 	return len(b)
 }
 
-// SplitRequest splits a subscribe/unsubscribe request whose JSON would exceed maxBytes. The
-// server drops frames over its MaxMessageSize (4096 bytes), so a request naming many topics is
-// sent as several requests with the same method/channel and a share of the topics each.
+// SplitRequest splits a subscribe/unsubscribe request whose JSON would exceed maxBytes.
+// FastConnect.Stream does not enforce a frame size limit in its code (the 4096 bytes there is only
+// its read buffer size; it reassembles longer messages), but a gateway in front of it is not
+// verified, so splitting at about 4000 bytes is kept as a defensive default: a request naming many
+// topics is sent as several requests with the same method/channel and a share of the topics each.
 // Anything else (no topics list, or small enough) is returned unchanged. A maxBytes <= 0 means
 // ssi.WSMaxFrameBytes.
 func SplitRequest(data map[string]interface{}, maxBytes int) []map[string]interface{} {

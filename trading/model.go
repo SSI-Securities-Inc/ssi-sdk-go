@@ -479,6 +479,34 @@ func FCOInfoFromMap(data map[string]interface{}) *FCOInfo {
 	}
 }
 
+// String lists every field except ClientID, which the server sends as "username" and which
+// identifies a person: printing an FCOInfo (%v, %+v, %s, Sprint, log lines) does not expose it.
+// ClientID is still readable as a field and still part of json.Marshal output. AccountNo is
+// printed as before.
+func (r FCOInfo) String() string {
+	params := "<nil>"
+	if p := r.Params; p != nil {
+		params = fmt.Sprintf("{StopPrice:%s Side:%v ActivePrice:%s TrailingAmount:%s TPActivePrice:%s SLActivePrice:%s TPPrice:%s SLPrice:%s TPSlip:%s SLSlip:%s Operator:%v}",
+			optFloatText(p.StopPrice), p.Side, optFloatText(p.ActivePrice), optFloatText(p.TrailingAmount),
+			optFloatText(p.TPActivePrice), optFloatText(p.SLActivePrice), p.TPPrice, p.SLPrice,
+			optFloatText(p.TPSlip), optFloatText(p.SLSlip), p.Operator)
+	}
+	return fmt.Sprintf("FCOInfo{FCOID:%s AccountNo:%s Quantity:%d Price:%s PriceSlip:%s Symbol:%s Type:%v FromDate:%s ToDate:%s MatchedQuantity:%d IsPlaceOrder:%t Status:%v Detail:%s Params:%s OrderType:%v}",
+		r.FCOID, r.AccountNo, r.Quantity, r.Price, optFloatText(r.PriceSlip), r.Symbol, r.Type, r.FromDate, r.ToDate,
+		r.MatchedQuantity, r.IsPlaceOrder, r.Status, r.Detail, params, r.OrderType)
+}
+
+// optFloatText prints an optional number as its value ("<nil>" when absent), not as an address.
+func optFloatText(f *float64) string {
+	if f == nil {
+		return "<nil>"
+	}
+	return strconv.FormatFloat(*f, 'g', -1, 64)
+}
+
+// GoString does the same for %#v.
+func (r FCOInfo) GoString() string { return r.String() }
+
 func FCOInfoSliceFromList(raw interface{}) []*FCOInfo {
 	list, _ := raw.([]interface{})
 	result := make([]*FCOInfo, 0, len(list))
@@ -492,7 +520,8 @@ func FCOInfoSliceFromList(raw interface{}) []*FCOInfo {
 
 // FCOListRequest is the query for the FCO list. ProcessStatus may hold several statuses: they go
 // out as a repeated processStatus query key. PageIndex/PageSize are sent only when > 0. From/To
-// are "YYYY/MM/DD HH:MM:SS" (a bare "YYYY/MM/DD" is accepted too).
+// are dates only, "yyyy/MM/dd" (no time of day: the server answers 400213 and the SDK refuses it
+// before sending).
 type FCOListRequest struct {
 	AccountNo     string
 	FCOID         string
@@ -1079,11 +1108,35 @@ func (r *FCOCancelRequest) ToJSON() (string, error) {
 // FCOCancelResponse is the response to cancelling an FCO.
 type FCOCancelResponse struct {
 	FCOID string
+	// Username is the user identifier the server returns (from the token subject); empty when the
+	// server sent none. It identifies a person: do not log it. String, GoString and therefore
+	// %v / %+v / %#v leave it out.
+	Username string
 }
 
 func FCOCancelResponseFromMap(data map[string]interface{}) *FCOCancelResponse {
-	return &FCOCancelResponse{FCOID: fcoIDFromMap(data)}
+	return &FCOCancelResponse{FCOID: fcoIDFromMap(data), Username: fcoUsernameFromMap(data)}
 }
+
+// fcoUsernameFromMap reads "username" from the payload or from its {"data": {...}} wrapper, as
+// fcoIDFromMap does for fcoId; missing or null is "".
+func fcoUsernameFromMap(data map[string]interface{}) string {
+	if data == nil {
+		return ""
+	}
+	if nested := asMap(data["data"]); nested != nil {
+		data = nested
+	}
+	return util.ToStr(data["username"])
+}
+
+// String leaves Username out so that printing the response does not expose the user identifier.
+func (r FCOCancelResponse) String() string {
+	return "FCOCancelResponse{FCOID:" + r.FCOID + "}"
+}
+
+// GoString does the same for %#v.
+func (r FCOCancelResponse) GoString() string { return r.String() }
 
 // FCOStatusHistoryItem is one status transition of an FCO.
 type FCOStatusHistoryItem struct {

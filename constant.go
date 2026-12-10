@@ -20,25 +20,28 @@ const (
 	// DefaultTradingAPIDomain follows APIURL while left at this default.
 	DefaultTradingAPIDomain = DefaultAPIURL
 	// TradingWSPath is the path of the trading WebSocket.
-	TradingWSPath            = "/ws/v3/trading"
-	DefaultTradingWSDomain   = "wss://api.ssi.com.vn" + TradingWSPath
-	DefaultOTPPollIntervalMs = 5000  // milliseconds
-	DefaultOTPPollMaxWaitMs  = 60000 // milliseconds
-	MaxBatchOrders           = 20
-	MaxClientRequestIDLength = 20
-	HTTPStatusConflict       = 409
-	TokenExpirySkewMs        = 30000 // a token this close to expiry counts as expired
-	SmartOTPPendingStatus    = 202
-	SmartOTPPendingCode      = 401114
-	RateLimitMaxRetries      = 3
-	RateLimitDefaultWaitMs   = 1000  // ms when a 429 carries no Retry-After (doubles per retry)
-	RateLimitMaxWaitMs       = 30000 // ms; a longer wait is not taken silently: RateLimitError is returned
-	WSReconnectMaxDelayMs    = 60000 // ms; upper bound of the exponential backoff
-	WSRateLimitBackoffMs     = 30000 // ms; minimum wait after the server answers 429 on connect
-	WSTokenRefreshLeadMs     = 60000 // ms; reconnect with a fresh token this long before expiry
-	WSServerMaxConnections   = 10
-	WSMaxFrameBytes          = 4000 // server MaxMessageSize is 4096; keep frames under it
-	TopicMarketFlag          = "market.flag"
+	TradingWSPath               = "/ws/v3/trading"
+	DefaultTradingWSDomain      = "wss://api.ssi.com.vn" + TradingWSPath
+	DefaultOTPPollIntervalMs    = 5000  // milliseconds
+	DefaultOTPPollMaxWaitMs     = 60000 // milliseconds
+	MaxBatchOrders              = 20    // the SDK's default for Config.MaxBatchOrders, not a server value
+	MaxClientRequestIDLength    = 20
+	HTTPStatusConflict          = 409
+	TokenExpirySkewMs           = 30000 // a token this close to expiry counts as expired
+	SmartOTPPendingStatus       = 202
+	SmartOTPPendingCode         = 401114
+	RateLimitMaxRetries         = 3
+	RateLimitDefaultWaitMs      = 1000     // ms when a 429 carries no Retry-After (doubles per retry)
+	RateLimitMaxWaitMs          = 30000    // ms; a longer wait is not taken silently: RateLimitError is returned
+	WSReconnectMaxDelayMs       = 60000    // ms; upper bound of the exponential backoff
+	WSRateLimitBackoffMs        = 30000    // ms; minimum wait after the server answers 429 on connect
+	WSRateLimitMaxWaitMs        = 180000   // ms; maximum wait after a 429 refusal frame, even for a larger retryAfter
+	WSTokenRefreshLeadMs        = 60000    // ms; reconnect with a fresh token this long before expiry
+	WSTokenRefreshMaxWaitMs     = 86400000 // ms (24 h); longest single wait for the token refresh: a later expiry is re-checked after 24 h on the same socket, no reconnect
+	WSTokenRefreshMinIntervalMs = 30000    // ms; minimum gap between two proactive token refreshes in a row (monotonic clock); the first one after Connect is not held
+	WSServerMaxConnections      = 10
+	WSMaxFrameBytes             = 4000 // defensive split size; FastConnect.Stream does not enforce a frame limit in code
+	TopicMarketFlag             = "market.flag"
 )
 
 // Paths served by the trading API host (orders, FCO, account, portfolio).
@@ -125,6 +128,21 @@ const (
 	ErrIndexSummaryNeedsOneOf               ServerErrorCode = 504207
 	ErrSecuritiesInfoNeedsOneOf             ServerErrorCode = 504208
 	ErrSecuritiesSummaryNeedsSymbolXorIndex ServerErrorCode = 504209
+
+	// Names follow the "msg" text of the server's error-code-mapping.json (FastConnect.Consumer.Api);
+	// the meaning is not confirmed by the server team. 401106-401108 and 500100/500101 can mean
+	// something else on FastConnect.Data.Api and the trading APIs (for 500100/500101 the
+	// Vietnamese "msg_vi" differs from "msg": an internal error at the trading engine / the
+	// order router), so branch on the number plus the API, not on the name alone.
+	// 401106-401108 are also refresh failures that need a new OTP (see RefreshReauthCodes).
+	// These six are in the table behind IsKnown / LookupServerErrorCode (an unknown code never
+	// errors; knowing a code does not change how an error is mapped or retried).
+	ErrRefreshTokenWrongType    ServerErrorCode = 401106 // "Invalid token type: expected refresh token."
+	ErrRefreshTokenMissingJTI   ServerErrorCode = 401107 // "Refresh token missing jti claim."
+	ErrRefreshTokenMissingKeyID ServerErrorCode = 401108 // "Refresh token missing key_id claim."
+	ErrRequestCancelled         ServerErrorCode = 499    // "Request cancelled"
+	ErrTokenClientIDMismatch    ServerErrorCode = 500100 // "Token verification failed: client_id mismatch."
+	ErrTokenScopesClaimMissing  ServerErrorCode = 500101 // "Token verification failed: scopes claim missing."
 )
 
 var knownServerErrorCodes = map[ServerErrorCode]bool{
@@ -138,6 +156,8 @@ var knownServerErrorCodes = map[ServerErrorCode]bool{
 	ErrSymbolInvalidCharacters: true, ErrFromAfterTo: true, ErrBoardNotAllowed: true,
 	ErrTimeframeNotSupported: true, ErrDateFormatInvalid: true, ErrIndexSummaryNeedsOneOf: true,
 	ErrSecuritiesInfoNeedsOneOf: true, ErrSecuritiesSummaryNeedsSymbolXorIndex: true,
+	ErrRefreshTokenWrongType: true, ErrRefreshTokenMissingJTI: true, ErrRefreshTokenMissingKeyID: true,
+	ErrRequestCancelled: true, ErrTokenClientIDMismatch: true, ErrTokenScopesClaimMissing: true,
 }
 
 // IsKnown reports whether the code is one the server documents. An unknown code never errors.
