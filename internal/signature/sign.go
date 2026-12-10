@@ -18,7 +18,7 @@ import (
 // Encoding of the produced signature.
 const (
 	EncodingHex    = "hex"    // REST X-Signature
-	EncodingBase64 = "base64" // trading WebSocket
+	EncodingBase64 = "base64" // trading WebSocket only with WithSignatureEncoding("base64"); its default "auto" signs hex
 )
 
 type rsaKeyValue struct {

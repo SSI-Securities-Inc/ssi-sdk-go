@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	ssi "github.com/SSI-Securities-Inc/ssi-sdk-go/v3"
+	"github.com/SSI-Securities-Inc/ssi-sdk-go/v3/internal/logger"
 )
 
 // ConnectionEvent is a change in the state of a streaming connection (see OnConnection).
@@ -50,16 +51,33 @@ func BackoffDelayMs(attempt int, baseMs, maxDelayMs int, jitter float64) int {
 		attempt = 30
 	}
 	exponential := math.Min(float64(maxDelayMs), math.Max(float64(baseMs), 0)*math.Pow(2, float64(attempt)))
+	if math.IsNaN(jitter) {
+		jitter = 0
+	}
 	jitter = math.Min(math.Max(jitter, 0), 1)
-	return int(math.Max(50, math.Round(exponential*(0.5+0.5*jitter))))
+	delay := math.Max(50, math.Round(exponential*(0.5+0.5*jitter)))
+	// float64 -> int is undefined above the int range: keep the result finite and non-negative.
+	if delay >= float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	return int(delay)
 }
 
 // ClassifyRejection classifies a {"code","msg"} frame sent when the server refuses a
 // connection. retryAfterMs is only set when the frame says so; the frame's retryAfter field is
-// in seconds and is converted here.
+// in seconds and is converted here. FastConnect.Stream does not send retryAfter (its rejection
+// frame is only {"code","msg"}), so retryAfterMs is normally nil and callers use their default
+// wait; the field is read only in case a gateway or a later server version adds it.
+// "retryAfter" is tried first, then "retry_after"; the first usable value wins. A value that is
+// missing, null, unreadable, negative, NaN or infinite is skipped like a missing one. A finite
+// value is capped at 1e6 s before the conversion so the int never overflows; the wait itself is
+// bounded later by RateLimitWaitMs.
 func ClassifyRejection(message map[string]interface{}) (kind RejectionKind, retryAfterMs *int) {
 	code := 0
-	if f, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(message["code"])), 64); err == nil {
+	// A code that is NaN, infinite or outside the int32 range stays 0 (Transient, like an
+	// unreadable code): converting such a float to int is implementation-defined in Go.
+	if f, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(message["code"])), 64); err == nil &&
+		!math.IsNaN(f) && f >= math.MinInt32 && f <= math.MaxInt32 {
 		code = int(f)
 	}
 	for _, key := range []string{"retryAfter", "retry_after"} {
@@ -68,7 +86,8 @@ func ClassifyRejection(message map[string]interface{}) (kind RejectionKind, retr
 			continue
 		}
 		f, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(raw)), 64)
-		if err != nil || f < 0 {
+		// NaN fails every comparison, so it is rejected explicitly (int(NaN) is implementation-defined).
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
 			continue
 		}
 		ms := int(math.Round(math.Min(f, 1e6) * 1000))
@@ -84,12 +103,17 @@ func ClassifyRejection(message map[string]interface{}) (kind RejectionKind, retr
 	return RejectionTransient, retryAfterMs
 }
 
-// RateLimitWaitMs is the wait after a 429 in milliseconds: the server's Retry-After if longer,
-// never under the floor.
+// RateLimitWaitMs is the wait after a 429 in milliseconds: the server's Retry-After clamped to
+// [ssi.WSRateLimitBackoffMs, ssi.WSRateLimitMaxWaitMs] (30 s to 3 min). nil or a negative value
+// counts as missing and gives the floor. The ceiling keeps a huge retryAfter from stalling the
+// stream for days and keeps the later ms-to-time.Duration conversion in range.
 func RateLimitWaitMs(retryAfterMs *int) int {
 	wait := ssi.WSRateLimitBackoffMs
 	if retryAfterMs != nil && *retryAfterMs > wait {
 		wait = *retryAfterMs
+	}
+	if wait > ssi.WSRateLimitMaxWaitMs {
+		wait = ssi.WSRateLimitMaxWaitMs
 	}
 	return wait
 }
@@ -113,75 +137,194 @@ func MsUntilRefresh(expiresAtMs, nowMs int64, leadMs int) (ms int64, ok bool) {
 	return 0, true
 }
 
+// expiryEpochMs converts an expiry in epoch seconds (as returned by the expiry provider) to epoch
+// milliseconds. ok is false when the value is NaN, infinite, not positive or too large for int64
+// once in milliseconds: such an expiry counts as unknown, so the float is never converted out of
+// range (that conversion is implementation-defined in Go).
+func expiryEpochMs(expiresAtSec float64) (ms int64, ok bool) {
+	f := expiresAtSec * 1000
+	// float64(math.MaxInt64) is 2^63, one past the int64 range: every float below it fits.
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f >= float64(math.MaxInt64) {
+		return 0, false
+	}
+	return int64(f), true
+}
+
+// refreshSpacingMs is how much longer a proactive token refresh must wait so that two in a row
+// are at least ssi.WSTokenRefreshMinIntervalMs apart. lastMs and nowMs are read from a monotonic
+// clock; refreshed is false until the first proactive refresh since Connect, which is never held.
+// The result is in [0, ssi.WSTokenRefreshMinIntervalMs]. A clock that went backwards holds the
+// full interval: the refresh is delayed, never skipped, and never by more than the interval.
+func refreshSpacingMs(lastMs, nowMs int64, refreshed bool) int64 {
+	if !refreshed {
+		return 0
+	}
+	minMs := int64(ssi.WSTokenRefreshMinIntervalMs)
+	elapsed := nowMs - lastMs
+	switch {
+	case elapsed < 0:
+		return minMs
+	case elapsed >= minMs:
+		return 0
+	default:
+		return minMs - elapsed
+	}
+}
+
+// refreshWaitMs is how long the stream waits before it next looks at the token expiry, in
+// milliseconds. ok is false when the expiry is unknown (see expiryEpochMs; also an expiry below
+// 1 ms): no proactive refresh, as before. Otherwise due tells what to do when the wait ends: true
+// means re-open the socket with a fresh token (MsUntilRefresh, unchanged); false means the expiry
+// is further away than ssi.WSTokenRefreshMaxWaitMs, so the wait is that cap and the expiry is
+// checked again afterwards, without reconnecting.
+func refreshWaitMs(expiresAtSec float64, nowMs int64, leadMs int) (waitMs int64, due, ok bool) {
+	expiresAtMs, known := expiryEpochMs(expiresAtSec)
+	if !known {
+		return 0, false, false
+	}
+	ms, known := MsUntilRefresh(expiresAtMs, nowMs, leadMs)
+	if !known {
+		return 0, false, false
+	}
+	if ms > ssi.WSTokenRefreshMaxWaitMs {
+		return ssi.WSTokenRefreshMaxWaitMs, false, true
+	}
+	return ms, true, true
+}
+
 // SubscriptionBook remembers what was subscribed so it can be re-sent after a reconnect.
+// The server does not resume or replay: messages published while the socket was down are lost,
+// and only the subscriptions themselves are restored.
+//
+// Channels and topics are matched without regard to letter case, as the server does, and the
+// spelling seen first is kept. An unsubscribe with no topics clears the whole channel, as it does
+// on the server. At most replayCap topics are re-sent.
 type SubscriptionBook struct {
 	mu       sync.Mutex
 	channels []string
 	topics   map[string][]string
 }
 
+// replayCap is how many topics Requests returns at most: the server accepts no more than 100
+// subscriptions per connection (all channels together) and rejects the rest.
+const replayCap = 100
+
+var bookLog = logger.New("ssi_sdk.transport.subscription_book")
+
 // NewSubscriptionBook starts with nothing subscribed.
 func NewSubscriptionBook() *SubscriptionBook {
 	return &SubscriptionBook{topics: map[string][]string{}}
 }
 
+// channelKey returns the spelling under which channel is stored (case-insensitive).
+func (b *SubscriptionBook) channelKey(channel string) (string, bool) {
+	for _, c := range b.channels {
+		if strings.EqualFold(c, channel) {
+			return c, true
+		}
+	}
+	return "", false
+}
+
+func (b *SubscriptionBook) dropChannel(key string) {
+	delete(b.topics, key)
+	for i, c := range b.channels {
+		if c == key {
+			b.channels = append(b.channels[:i:i], b.channels[i+1:]...)
+			break
+		}
+	}
+}
+
+// containsFold reports whether list holds s, ignoring letter case.
+func containsFold(list []string, s string) bool {
+	for _, v := range list {
+		if strings.EqualFold(v, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // Record applies an outgoing subscribe/unsubscribe request to the book (others are ignored).
+// An unsubscribe whose topics are missing or empty forgets the whole channel.
 func (b *SubscriptionBook) Record(request map[string]interface{}) {
 	method := strings.ToLower(fmt.Sprint(request["method"]))
 	channel, ok := request["channel"].(string)
-	topics, okTopics := topicsOf(request["topics"])
-	if !ok || !okTopics {
+	if !ok {
+		return
+	}
+	rawTopics := request["topics"]
+	topics, okTopics := topicsOf(rawTopics)
+	unsubscribeAll := method == "unsubscribe" && (rawTopics == nil || (okTopics && len(topics) == 0))
+	if !okTopics && !unsubscribeAll {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	switch method {
 	case "subscribe":
-		if _, exists := b.topics[channel]; !exists {
-			b.channels = append(b.channels, channel)
+		key, exists := b.channelKey(channel)
+		if !exists {
+			key = channel
+			b.channels = append(b.channels, key)
 		}
 		for _, t := range topics {
-			if !contains(b.topics[channel], t) {
-				b.topics[channel] = append(b.topics[channel], t)
+			if !containsFold(b.topics[key], t) {
+				b.topics[key] = append(b.topics[key], t)
 			}
 		}
 	case "unsubscribe":
-		current := b.topics[channel]
+		key, exists := b.channelKey(channel)
+		if !exists {
+			return
+		}
+		if unsubscribeAll {
+			b.dropChannel(key)
+			return
+		}
+		current := b.topics[key]
 		kept := current[:0:0]
 		for _, t := range current {
-			if !contains(topics, t) {
+			if !containsFold(topics, t) {
 				kept = append(kept, t)
 			}
 		}
 		if len(kept) == 0 {
-			delete(b.topics, channel)
-			for i, c := range b.channels {
-				if c == channel {
-					b.channels = append(b.channels[:i:i], b.channels[i+1:]...)
-					break
-				}
-			}
+			b.dropChannel(key)
 		} else {
-			b.topics[channel] = kept
+			b.topics[key] = kept
 		}
 	}
 }
 
-// Requests is one subscribe request per channel that has topics, ready to send again.
+// Requests is one subscribe request per channel that has topics, ready to send again. It holds
+// at most replayCap topics in all (first remembered first); when more are remembered it logs a
+// warning with the two counts and leaves the rest out.
 func (b *SubscriptionBook) Requests() []map[string]interface{} {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	var out []map[string]interface{}
+	remembered, left := 0, replayCap
 	for _, channel := range b.channels {
 		topics := b.topics[channel]
-		if len(topics) == 0 {
+		remembered += len(topics)
+		if len(topics) == 0 || left <= 0 {
 			continue
 		}
+		if len(topics) > left {
+			topics = topics[:left]
+		}
+		left -= len(topics)
 		out = append(out, map[string]interface{}{
 			"method":  "subscribe",
 			"channel": channel,
 			"topics":  append([]string{}, topics...),
 		})
+	}
+	b.mu.Unlock()
+	if remembered > replayCap {
+		// Counts only: topic names can carry an account number.
+		bookLog.Info("Warning: %d subscriptions remembered; re-sending only the first %d (the server's per-connection limit)", remembered, replayCap)
 	}
 	return out
 }
@@ -192,13 +335,4 @@ func (b *SubscriptionBook) Clear() {
 	defer b.mu.Unlock()
 	b.channels = nil
 	b.topics = map[string][]string{}
-}
-
-func contains(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }

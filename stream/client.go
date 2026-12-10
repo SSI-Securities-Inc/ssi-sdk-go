@@ -189,6 +189,18 @@ func (s *Service) SetOnConnection(callback func(transport.ConnectionEvent)) {
 	s.ws.SetOnState(callback)
 }
 
+// SetOnClose sets the callback that receives the close code and reason each time the server ends
+// the socket or the connection drops (code 1006 when there was no close frame); nil clears it. It
+// is called once per closed socket and not when you disconnect yourself. The reason is text from
+// the server for people and logs, not a contract. A reconnect follows when AutoReconnect is on.
+func (s *Service) SetOnClose(callback func(transport.CloseInfo)) {
+	s.ws.SetOnClose(callback)
+}
+
+// LastCloseInfo is how the latest socket was closed by the server (or dropped); nil before the
+// first such close and after a new Connect.
+func (s *Service) LastCloseInfo() *transport.CloseInfo { return s.ws.LastCloseInfo() }
+
 // IsConnected reports whether the socket is connected right now.
 func (s *Service) IsConnected() bool { return s.ws.IsConnected() }
 

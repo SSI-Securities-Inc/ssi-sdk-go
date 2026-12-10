@@ -33,3 +33,7 @@ go.work.sum
 
 tests
 TEST.md
+
+# Test sources are kept local and not published
+*_test.go
+testdata/

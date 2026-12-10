@@ -13,6 +13,12 @@ func num(m map[string]interface{}, keys ...string) float64 {
 	return util.ToFloat64(util.Pick(m, keys...))
 }
 
+// hasNum reports whether the first present key holds a number (or a numeric string): false for a
+// missing key, null, blank or non-numeric text. It tells a real 0 from "the server sent nothing".
+func hasNum(m map[string]interface{}, keys ...string) bool {
+	return util.ToOptFloat64(util.Pick(m, keys...)) != nil
+}
+
 func whole(m map[string]interface{}, keys ...string) int {
 	return util.ToInt(util.Pick(m, keys...))
 }
@@ -60,6 +66,13 @@ func (r *AccountBalanceRequest) ToMap() map[string]string {
 }
 
 // EquityAccountBalance is equity account balance information.
+//
+// For an equity account the server currently sends InterestLoan, OverdueFeeLoan, AdvanceCashT0,
+// AdvanceCashT1 and Dividend as null (or leaves them out) because its cash source has no matching
+// value. The float64 fields keep their type and read 0 then, which looks the same as a real 0.
+// The HasXxx flags (set per response, not by account type) tell them apart: a flag is true only
+// when that response carried a number for the field. Making the fields nullable is left for a
+// major version.
 type EquityAccountBalance struct {
 	AccountNo        string
 	AccountBalance   float64
@@ -80,6 +93,17 @@ type EquityAccountBalance struct {
 	AdvanceCashT1    float64
 	HoldSubscription float64
 	Dividend         float64
+
+	// HasInterestLoan is true when the response carried a number for interestLoan.
+	HasInterestLoan bool
+	// HasOverdueFeeLoan is true when the response carried a number for overdueFeeLoan.
+	HasOverdueFeeLoan bool
+	// HasAdvanceCashT0 is true when the response carried a number for advancedCashT0.
+	HasAdvanceCashT0 bool
+	// HasAdvanceCashT1 is true when the response carried a number for advancedCashT1.
+	HasAdvanceCashT1 bool
+	// HasDividend is true when the response carried a number for dividend.
+	HasDividend bool
 }
 
 func EquityAccountBalanceFromMap(data map[string]interface{}) *EquityAccountBalance {
@@ -103,6 +127,12 @@ func EquityAccountBalanceFromMap(data map[string]interface{}) *EquityAccountBala
 		AdvanceCashT1:    num(data, "advancedCashT1", "advanceCashT1"),
 		HoldSubscription: num(data, "holdSubscription"),
 		Dividend:         num(data, "dividend"),
+
+		HasInterestLoan:   hasNum(data, "interestLoan"),
+		HasOverdueFeeLoan: hasNum(data, "overdueFeeLoan"),
+		HasAdvanceCashT0:  hasNum(data, "advancedCashT0", "advanceCashT0"),
+		HasAdvanceCashT1:  hasNum(data, "advancedCashT1", "advanceCashT1"),
+		HasDividend:       hasNum(data, "dividend"),
 	}
 }
 

@@ -2,6 +2,8 @@
 
 Go SDK cho nền tảng giao dịch chứng khoán SSI. Hỗ trợ REST API và WebSocket streaming.
 
+Phiên bản 3.4.2. Thay đổi và breaking changes: [CHANGELOG.md](CHANGELOG.md). Danh sách method: [API_METHODS.md](API_METHODS.md).
+
 [![Go Reference](https://pkg.go.dev/badge/github.com/SSI-Securities-Inc/ssi-sdk-go.svg)](https://pkg.go.dev/github.com/SSI-Securities-Inc/ssi-sdk-go)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/SSI-Securities-Inc/ssi-sdk-go?logo=go)](https://github.com/SSI-Securities-Inc/ssi-sdk-go)
 [![Release](https://img.shields.io/github/v/release/SSI-Securities-Inc/ssi-sdk-go)](https://github.com/SSI-Securities-Inc/ssi-sdk-go/releases)
@@ -55,15 +57,17 @@ config.PrivateKey  = "YOUR_PRIVATE_KEY"  // chỉ cần cho Trading
 | `PrivateKey` | `string` | `""` | Private key để ký lệnh giao dịch |
 | `APIURL` | `string` | `"https://api.ssi.com.vn"` | URL REST API |
 | `StreamingURL` | `string` | `"wss://stream.ssi.com.vn/ws/v3"` | URL WebSocket streaming |
-| `TimeoutMs` | `int` | `60000` | Timeout request (mili-giây). Chỉ `GET` được retry khi timeout; `POST`/`PUT`/`DELETE` (auth, OTP, lệnh) gửi đúng một lần |
-| `MaxRetries` | `int` | `5` | Số lần retry tối đa |
-| `RetryDelayMs` | `int` | `2000` | Delay cơ sở giữa các lần retry (exponential backoff, mili-giây) |
+| `TimeoutMs` | `int` | `60000` | Timeout request (mili-giây). Chỉ `GET` được retry (timeout, 502/503/504, lỗi kết nối); `POST`/`PUT`/`DELETE` (auth, OTP, lệnh) gửi đúng một lần |
+| `MaxRetries` | `int` | `5` | Số lần retry timeout tối đa. Với `GET` còn bị kẹp bởi `MaxGetRetries` (`min(MaxRetries, MaxGetRetries)`) |
+| `RetryDelayMs` | `int` | `2000` | Delay cơ sở giữa các lần retry timeout (exponential backoff, mili-giây, mỗi lần chờ tối đa 5 giây) |
+| `MaxGetRetries` | `int` | `3` | Số lần thử lại một `GET` (sau lần gọi đầu) khi 502/503/504, lỗi kết nối hoặc timeout. `0` = tắt hẳn (kể cả retry timeout); hợp lệ 0-10, ngoài khoảng -> `*fc.ValidationError` ở lần gọi REST đầu tiên. Mặc định 3 do `NewConfig` đặt: `Config` dựng bằng struct literal có `0` (tắt) |
+| `AcceptLanguage` | `string` | `""` | Header `Accept-Language` cho REST (một language tag như `vi`, `en`, `en-US`; chữ/số/`-`, tối đa 35 ký tự). Rỗng = không gửi. Server trả tiếng Việt khi có `vi`, mặc định tiếng Anh; 403 thiếu scope và 429 luôn tiếng Anh. Không áp cho WebSocket |
 | `RateLimitPerSecond` | `int` | `10` | Giới hạn request/giây (0 = không giới hạn) |
-| `LogLevel` | `string` | `"INFO"` | Mức log: DEBUG, INFO, WARNING, ERROR |
+| `LogLevel` | `string` | `"INFO"` | Mức log: DEBUG, INFO, WARN (hoặc WARNING), ERROR. `WARN` trước đây rơi về INFO, nay là mức thật |
 | `Proxy` | `string` | `""` | URL proxy HTTP/HTTPS cho REST. URL sai -> lỗi (không tự chuyển sang kết nối trực tiếp) |
 | `TradingAPIDomain` | `string` | `"https://api.ssi.com.vn"` | Host của REST trading (`/api/v3/trading/*`, `/api/v3/account/*`). Mặc định theo `APIURL` |
 | `TradingWSDomain` | `string` | `"wss://api.ssi.com.vn/ws/v3/trading"` | WebSocket đặt lệnh (gói `tradingws`), chỉ `wss://` |
-| `MaxBatchOrders` | `int` | `20` | Số lệnh tối đa mỗi batch (lớn hơn bị từ chối ngay tại SDK) |
+| `MaxBatchOrders` | `int` | `20` | Số lệnh tối đa mỗi batch (lớn hơn bị từ chối ngay tại SDK). 20 là mặc định của SDK; code server mặc định 50, giá trị production chưa xác nhận |
 | `UserAgent` | `string` | `""` | User-Agent cho HTTP và payload lệnh |
 | `AutoReconnect` | `bool` | `true` | Tự kết nối lại WebSocket streaming khi bị rớt |
 | `OTPPollIntervalMs` | `int` | `5000` | Mili-giây giữa các lần poll Smart OTP |
@@ -305,7 +309,7 @@ err = data.MarketData.IterOHLC("SSI", market.TimeframeDay1, q, func(c market.OHL
 })
 ```
 
-`DownloadOHLC1Minute` / `DownloadOHLC1Day` trả `market.ErrNotImplemented` (server chưa có endpoint tải hàng loạt). `GetIndexSummary*`, `GetBoardSummary*`, `GetSecuritiesInfo` trả `nil, nil` khi không có dữ liệu.
+`DownloadOHLC1Minute` / `DownloadOHLC1Day` trả `market.ErrNotImplemented`: server CÓ `GET data/file` và `GET data/download`, nhưng SDK này chưa hỗ trợ. `GetIndexSummary*`, `GetBoardSummary*`, `GetSecuritiesInfo` trả `nil, nil` khi không có dữ liệu.
 
 ```go
 ohlc, err := data.MarketData.GetOHLC1DayHistorical(
@@ -314,6 +318,18 @@ ohlc, err := data.MarketData.GetOHLC1DayHistorical(
 ```
 
 **Tham số historical:** `symbol`, `fromDate`/`toDate` (yyyy/MM/dd), `page` (bắt đầu từ 1), `size` (tối đa 1000).
+
+**Giá và khối lượng chính xác (`...Raw`):** giá/giá trị trong kết quả Data REST là `float64` để tiện dùng nên có thể không chính xác thập phân. Cần giá trị đúng như server gửi thì đọc trường chuỗi `...Raw` tương ứng (`""` khi thiếu hoặc null):
+
+```go
+bars, _ := data.MarketData.GetOHLC1DayHistorical("SSI", "2026/03/27", "2026/04/22", 1, 10)
+exact := bars[0].ClosePriceRaw // chuỗi đúng như server gửi, ví dụ "26.40"
+vol := bars[0].VolumeRaw       // server gửi khối lượng dạng thập phân; Volume (int) cắt phần lẻ về 0
+```
+
+`OHLCData`, `MarketIndexSummary`, `SecuritiesSummary` và `SecuritiesInfo` có 40 trường `...Raw` (cộng `OHLCData.VolumeRaw`); các trường `float64`/`*float64`/`int` cũ không đổi, và `...Raw` không nằm trong kết quả `json.Marshal`. Các field đếm kiểu `int` khác và giá trần/sàn/tham chiếu của master data không có `...Raw`.
+
+**Hàm danh sách không nuốt lỗi:** nếu response là object có `code` khác 200/204 (số hoặc chuỗi) thì hàm trả `*fc.APIError`, kể cả khi có kèm `data`. Response 204 rỗng, `{}` và `{"data":null}` vẫn là danh sách rỗng.
 
 ### 3.2. Danh sách chỉ số thị trường
 
@@ -332,6 +348,8 @@ summary, err := data.MarketData.GetIndexSummaryHistorical("VNINDEX", "2026/01/15
 summary, err := data.MarketData.GetBoardSummary(market.BoardHOSE)
 summary, err := data.MarketData.GetBoardSummaryHistorical(market.BoardHOSE, "2026/01/15")
 ```
+
+`tradingDate` của hai hàm `...Historical` phải là ngày có thật theo dạng `yyyy/MM/dd` (kể cả năm 0001-9999); sai thì trả `*fc.ValidationError` ngay, không gửi request (server trả 400213 cho cùng dữ liệu).
 
 ### 3.4. Thông tin chứng khoán
 
@@ -412,6 +430,8 @@ balance, err := t.Portfolio.GetEquityBalance("1234561")
 derBalance, err := t.Portfolio.GetDerivativeBalance("1234568")
 ```
 
+Với tài khoản cơ sở, server hiện gửi `interestLoan`, `overdueFeeLoan`, `advancedCashT0`, `advancedCashT1` và `dividend` là `null` (hoặc bỏ trống) vì nguồn tiền không có giá trị tương ứng. Các trường `float64` đó vẫn đọc ra `0`, nhìn giống một giá trị 0 thật. Dùng cờ để phân biệt: `balance.HasInterestLoan`, `HasOverdueFeeLoan`, `HasAdvanceCashT0`, `HasAdvanceCashT1`, `HasDividend` chỉ `true` khi response đó thật sự có số. Cờ tính theo từng response, không theo loại tài khoản; kiểu và giá trị mặc định không đổi.
+
 ### 4.2. Vị thế (Positions)
 
 ```go
@@ -419,14 +439,25 @@ positions, err := t.Portfolio.GetEquityPositions("1234561")
 derPositions, err := t.Portfolio.GetDerivativePositions("1234568")
 openPos, err := t.Portfolio.GetOpenDerivativePositions("1234568")
 closedPos, err := t.Portfolio.GetClosedDerivativePositions("1234568")
+
+// Tuỳ chọn querySummary (mặc định true); hàm cũ không đổi chữ ký
+positions, err = t.Portfolio.GetEquityPositionsWithOptions("1234561", portfolio.WithQuerySummary(false))
 ```
+
+Biến thể `...WithOptions`: `GetEquityPositionsWithOptions`, `GetDerivativePositionsWithOptions`, `GetOpenDerivativePositionsWithOptions`, `GetClosedDerivativePositionsWithOptions` (import `github.com/SSI-Securities-Inc/ssi-sdk-go/v3/portfolio`). Giá trị được truyền thẳng cho server; SDK không diễn giải `querySummary=false`.
 
 ### 4.3. Sổ lệnh (Order Book)
 
 ```go
 orders, err := t.Portfolio.GetTodayOrders("1234561")
 orders, err := t.Portfolio.GetHistoricalOrders("1234561", "2026/01/01", "2026/01/31")
+
+// Lọc theo mã / trạng thái (không gửi khi bỏ trống, giá trị truyền thẳng cho server)
+orders, err = t.Portfolio.GetTodayOrdersWithOptions("1234561", portfolio.WithSymbol("SSI"), portfolio.WithOrderStatus("FF"))
+orders, err = t.Portfolio.GetHistoricalOrdersWithOptions("1234561", "2026/01/01", "2026/01/31", portfolio.WithSymbol("SSI"))
 ```
+
+`GetHistoricalOrders*` bắt buộc `fromDate`/`toDate` nhưng chưa kiểm tra định dạng/khoảng ngày tại SDK (server trả 400004/400009 nếu sai).
 
 ### 4.4. PPMMR (Purchasing Power / Margin Maintenance Ratio)
 
@@ -561,6 +592,10 @@ history, err := t.Trading.GetFcoStatusHistory(gtd.FCOID)
 
 Khi đặt FCO, ngày phải ở dạng `YYYY/MM/DD HH:MM:SS`, `from <= to` và khoảng tối đa 31 ngày (kiểm tra tại SDK).
 
+Ngược lại, tra cứu theo ngày (`GetFcoByDate` qua REST, `ListFCO` qua Trading WebSocket) chỉ nhận **ngày** `yyyy/MM/dd`, không có giờ: `FromDate`/`ToDate` có giờ (`2026/12/01 00:00:00`) trả `*fc.ValidationError` ngay, không gửi gì (SDK không tự cắt giờ). Để trống một đầu = không lọc đầu đó. Năm `0000` bị từ chối ở mọi hàm kiểm tra ngày. Thông điệp lỗi ngày chỉ hiện tối đa 32 ký tự của giá trị bạn truyền, ký tự ngoài ASCII in được hiện là `?`.
+
+`FCOInfo.ClientID`, `FCOCancelResponse.Username` và `stream.FCOOrderUpdateMessage.Username` là định danh người dùng (server gửi trong `username`): không in ra bằng `%v`/`%+v`/`%#v`/`%s` và không nên ghi log.
+
 | Method | Mô tả |
 |--------|-------|
 | `PlaceFcoGtd(...)` | Đặt lệnh GTD (Good Till Date) |
@@ -651,6 +686,7 @@ Số liệu tuỳ chọn là con trỏ (`nil` khi server không gửi), ví dụ
 | `SetOnOrderMatch` | `*stream.OrderMatchMessage` (lệnh khớp) |
 | `SetOnPortfolio` | `*stream.PortfolioMessage` |
 | `SetOnConnection` | `transport.ConnectionEvent` (`State`: connected / reconnected / disconnected / failed) |
+| `SetOnClose` | `transport.CloseInfo` (`Code`, `Reason`): server đóng kết nối, xem bên dưới |
 
 ```go
 s.Streaming.SetOnOrder(func(m *stream.OrderStatusMessage) { fmt.Println(m.Symbol, m.Status) })
@@ -659,11 +695,19 @@ s.Streaming.SetOnConnection(func(e transport.ConnectionEvent) { log.Println("ws:
 s.Streaming.IsConnected()     // bool
 s.Streaming.ReconnectCount()  // số lần mở lại socket
 s.Streaming.LastError()       // lỗi làm kết nối dừng hẳn (nil khi bình thường)
+
+// Mã đóng WebSocket (transport.CloseInfo); cùng cách dùng cho tradingws.Client / tradingws.Service
+s.Streaming.SetOnClose(func(i transport.CloseInfo) { log.Printf("closed: %d %s", i.Code, i.Reason) })
+last := s.Streaming.LastCloseInfo() // *transport.CloseInfo, nil trước lần đóng đầu tiên
 ```
 
-**Tự kết nối lại:** `Connect()` trả về sau lần kết nối đầu tiên, sau đó SDK giám sát socket: backoff luỹ thừa có giới hạn + jitter, token mới mỗi lần kết nối, kết nối lại chủ động trước khi token hết hạn, tôn trọng frame từ chối `{"code","msg"}` (401/403 refresh một lần; 429 chờ tối thiểu 30 giây), tự subscribe lại, và luôn đóng socket cũ trước khi mở socket mới. Tắt bằng `config.AutoReconnect = false`. Khi `State == "failed"` (ví dụ cần OTP mới) sẽ không kết nối lại.
+`SetOnClose` được gọi một lần mỗi khi **server** kết thúc kết nối. `i.Code` là mã đóng: `1006` khi socket đứt mà không có close frame, `1005` khi close frame không kèm status. `i.Reason` là chữ ngắn của server đã được làm sạch (bỏ ký tự điều khiển, tối đa 120 ký tự/123 byte), chỉ để tham khảo, đừng parse. `LastCloseInfo()` trả bản sao, reset khi `Connect` lại và giữ qua auto-reconnect. Callback **không** được gọi khi bạn tự `Disconnect`/`Close`, và **không** được gọi khi server từ chối lúc bắt tay (HTTP 403, hoặc frame `{"code":403}` rồi close 1008) vì SDK tự đóng socket; khi đó lỗi bạn nhận là `*fc.ForbiddenError` (stream; chỉ sau khi SDK đã refresh token một lần mà 403 vẫn còn) / `*fc.TradingWSError`. Panic trong callback được SDK bắt lại. Log: 1000/1001 ở mức INFO, mã khác ở mức WARN (chỉ code và reason ngắn). Lệnh Trading WebSocket đang chờ khi server đóng socket nhận `*fc.WebSocketError` có thêm `(code 1008, reason "...")` trong thông điệp.
 
-**Topic được kiểm tra trước khi gửi** (sai -> `*fc.ValidationError`); mã chỉ số/mã chứng khoán được viết hoa; khung interval chỉ nhận `tick`/`1m`/`5m`; yêu cầu subscribe dài được tách thành nhiều frame dưới 4096 byte.
+**Tự kết nối lại:** `Connect()` trả về sau lần kết nối đầu tiên, sau đó SDK giám sát socket: backoff luỹ thừa có giới hạn + jitter, token mới mỗi lần kết nối, kết nối lại chủ động trước khi token hết hạn (hai lần refresh chủ động liên tiếp cách nhau tối thiểu 30 giây, `fc.WSTokenRefreshMinIntervalMs`), tôn trọng frame từ chối `{"code","msg"}` (401/403 refresh một lần; 429 chờ tối thiểu 30 giây), tự subscribe lại, và luôn đóng socket cũ trước khi mở socket mới. Tắt bằng `config.AutoReconnect = false`. Khi `State == "failed"` (ví dụ cần OTP mới) sẽ không kết nối lại.
+
+Sau khi kết nối lại, SDK chỉ subscribe lại những gì còn đang subscribe: `unsubscribe` không có topic xoá cả channel, channel/topic chỉ khác hoa/thường được gộp, và tối đa 100 topic được gửi lại (giới hạn mỗi kết nối trong code server; có một dòng log, chỉ có số đếm, khi nhớ nhiều hơn). Server **không resume/replay**: tin phát trong lúc mất kết nối sẽ mất, chỉ subscription được khôi phục. Trading WebSocket (`tradingws`) không tự kết nối lại: tạo lại kết nối và subscribe lại. Khi server trả ack `status: ok` nhưng từ chối một phần (`Invalid`, `Denied`, `Rejected (subscription limit reached)`), SDK ghi một dòng log chỉ có danh mục và số đếm, không có tên topic; không có event/callback mới.
+
+**Topic được kiểm tra trước khi gửi** (sai -> `*fc.ValidationError`, thông điệp không lặp lại filter); mã chỉ số/mã chứng khoán được viết hoa; khung interval chỉ nhận `tick`/`1m`/`5m`; yêu cầu subscribe dài được tách thành nhiều frame (SDK tách ở khoảng 4000 byte để phòng xa; code server `FastConnect.Stream` không áp giới hạn frame, 4096 chỉ là buffer đọc).
 
 ### 6.2. Subscribe dữ liệu thị trường
 
@@ -687,7 +731,7 @@ s.Streaming.SubscribeSymbolOhlcv([]string{"SSI"}, market.TimeframeMinute1, nil)
 ```
 
 `SubscribeBoard`/`SubscribeIndex` gửi `trade.<mã>@*` (+ `quote`, `room`): server chỉ rải sàn/rổ chỉ số ra các mã thành phần khi có `@*`.
-Mỗi topic chỉ một mã (hoặc khoảng `A-B`); danh sách `VNM,FPT` trong một topic bị `ValidationError` vì server không tách dấu phẩy.
+Dạng `A-B` trong filter là **danh sách mã nối bằng `-`**, không phải khoảng theo bảng chữ cái: `trade.ACB-SSI-HPG@tick` subscribe ACB, SSI và HPG. Một danh sách tối đa 100 mã khác nhau (không phân biệt hoa/thường), mỗi mã 1-64 ký tự chữ/số/`_`, và mỗi mã tính là một subscription của kết nối (code server mặc định tối đa 100 mỗi kết nối; giá trị đang chạy chưa xác nhận). Danh sách không dùng được với `@*` (dùng một mã chỉ số/sàn: `trade.VN30@*`). Với `order`/`portfolio`, filter là `*` hoặc đúng một khoá tài khoản (chữ/số/`_`/`-`), không bao giờ tách theo `-`. Nến `trade.index` (`@1m`, `@5m`) nhận danh sách chỉ số cụ thể, vẫn từ chối `*`. Danh sách có dấu phẩy `VNM,FPT` trong một topic bị `ValidationError` vì server không tách dấu phẩy; `BuildTopics` vẫn sinh một topic cho mỗi mã.
 
 Có alias dễ đọc hơn: `SubscribeIndexTicks`, `SubscribeMasterData`, `SubscribeSessionFlag`, `SubscribeOrders`, `SubscribeTrades`, `SubscribeQuotes`, `SubscribeForeignRoom`, `SubscribePutThrough`, `SubscribeOddLot`, `SubscribeCandles`, `SubscribeExchangeTrades`, `SubscribeIndexConstituents`, `SubscribePositions` (đều có `Unsubscribe...` tương ứng).
 
@@ -789,7 +833,8 @@ func main() {
 | Error Type | Mô tả |
 |------------|-------|
 | `*fc.SSIError` | Base error cho tất cả lỗi SDK |
-| `*fc.AuthenticationError` | Xác thực thất bại (sai credentials, token hết hạn) |
+| `*fc.AuthenticationError` | Xác thực thất bại (sai credentials, token hết hạn, HTTP 401) |
+| `*fc.ForbiddenError` | HTTP 403 (token hợp lệ nhưng thiếu scope, mã `403100`; hoặc handshake/frame `{"code":403}` của stream, chỉ khi 403 vẫn còn sau một lần SDK refresh token và thử lại). Nhúng `AuthenticationError` |
 | `*fc.APIError` | API trả về lỗi — có thêm `StatusCode`, `ResponseBody` |
 | `*fc.WebSocketError` | Lỗi kết nối hoặc giao tiếp WebSocket |
 | `*fc.ValidationError` | Lỗi validate input |
@@ -801,6 +846,23 @@ func main() {
 | `*fc.TradingWSError` | Lỗi từ Trading WebSocket (`Status`, `ErrorCode`, `ServerMessage`) |
 
 Các lỗi con unwrap về lỗi cha, nên `errors.As` hoạt động cho cả hai (ví dụ `SmartOTPPendingError` cũng là `AuthenticationError`).
+
+**Đổi ở 3.4.2: 403 là `*fc.ForbiddenError`.** Trước đây HTTP 403 (và frame `{"code":403}` của stream, khi đó còn báo nhầm status 401) trả `*fc.AuthenticationError`. Nay là `*fc.ForbiddenError` (với stream, chỉ sau khi SDK đã refresh token một lần mà 403 vẫn còn); `errors.As(err, &authErr)` với `*fc.AuthenticationError` vẫn khớp (`StatusCode` 403), nhưng type assertion trực tiếp (`err.(*fc.AuthenticationError)`) và `case *fc.AuthenticationError:` trong type switch thì không khớp 403 nữa: hãy chuyển sang `errors.As`. Kiểm `*fc.ForbiddenError` trước `*fc.AuthenticationError` để phân biệt thiếu scope với token sai/hết hạn:
+
+```go
+var forbidden *fc.ForbiddenError
+var authErr *fc.AuthenticationError
+switch {
+case errors.As(err, &forbidden): // token hợp lệ nhưng thiếu scope: không cần xác thực lại
+case errors.As(err, &authErr):   // 401: xác thực lại
+}
+```
+
+403 mang mã 401113/401115/401116 vẫn là `*fc.SmartOTPRejectedError`. Trading WebSocket không đổi: vẫn `*fc.TradingWSError` với `Status` 403.
+
+Hàm danh sách của market data trả `*fc.APIError` khi response là object có `code` khác 200/204 (kể cả khi có kèm `data`). `ValidateMaxGetRetries(n)` và `ValidateAcceptLanguage(tag)` kiểm giá trị cấu hình sớm; giá trị sai trả `*fc.ValidationError` ở lần gọi REST đầu tiên.
+
+**Mã lỗi mới trong `ServerErrorCode`:** `ErrRefreshTokenWrongType` (401106), `ErrRefreshTokenMissingJTI` (401107), `ErrRefreshTokenMissingKeyID` (401108), `ErrRequestCancelled` (499), `ErrTokenClientIDMismatch` (500100), `ErrTokenScopesClaimMissing` (500101); `IsKnown()` và `LookupServerErrorCode` nay trả `true` cho 6 mã này (35 mã). Tên đặt theo `msg` của server, nghĩa chưa được server team xác nhận và có thể khác nhau giữa Data/Trading API: phân nhánh theo mã **và** API, không chỉ theo tên. Bốn cặp hằng dùng chung một số nên không phân biệt được: `ErrOTPSendFailed`/`ErrSymbolRequired` (400104), `ErrInvalidAPICredential`/`ErrTokenWithoutOTP` (401105), `ErrPushApprovalPending`/`ErrSmartOTPPending` (401114), `ErrSignatureMismatch`/`ErrSignatureInvalid` (401013).
 
 `APIError.Code` là mã lỗi của server (HTTP status nằm ở `StatusCode`). Thông điệp lỗi không chứa body gốc, URL hay token.
 
@@ -857,6 +919,40 @@ config.TradingAPIDomain   = "https://api.ssi.com.vn"
 
 SDK tự theo header rate-limit của server: `X-RateLimit-Limit` hạ tốc độ gửi (không bao giờ vượt `RateLimitPerSecond`), `X-RateLimit-Remaining: 0` nghỉ 1 giây, `429` trên `GET` được chờ (`Retry-After`, tối đa 30 giây, 3 lần) trước khi trả `RateLimitError`.
 
+### Retry `GET` (mặc định BẬT từ 3.4.2)
+
+```go
+import (
+    fc "github.com/SSI-Securities-Inc/ssi-sdk-go/v3"     // ValidateMaxGetRetries
+    "github.com/SSI-Securities-Inc/ssi-sdk-go/v3/ssi"    // NewConfig
+)
+
+config := ssi.NewConfig("YOUR_CLIENT_ID") // MaxGetRetries = 3
+config.MaxGetRetries = 0                  // tắt hẳn retry GET (kể cả retry timeout)
+if err := fc.ValidateMaxGetRetries(config.MaxGetRetries); err != nil { /* 0..10 */ }
+```
+
+- `GET` (và `HEAD`) được thử lại tối đa `MaxGetRetries` lần (mặc định 3, tức tối đa 4 lần gọi) khi HTTP 502/503/504, lỗi kết nối không có phản hồi (không tính lỗi TLS/chứng chỉ) và timeout. Ba nguyên nhân dùng chung một ngân sách; `0` tắt tất cả, kể cả retry timeout. Giá trị ngoài 0-10 trả `*fc.ValidationError` ở lần gọi REST đầu tiên.
+- Mặc định 3 do `NewConfig` đặt. `Config` dựng bằng struct literal không qua `NewConfig` có `MaxGetRetries = 0`, tức là **tắt**.
+- `MaxRetries` (mặc định 5) vẫn kẹp retry timeout: một `GET` timeout nay được thử lại tối đa 3 lần (trước là 5). Mỗi lần chờ trước retry timeout là `RetryDelayMs` x 2^(n-1), không jitter, nhưng tối đa 5 giây (trước đây không có trần).
+- Chờ trước retry 5xx/lỗi kết nối: 0,5 giây x 2^(n-1) cộng jitter 0-25%, tối đa 5 giây mỗi lần; tổng thời gian chờ của một request tối đa 15 giây (chưa tính thời gian của chính các lần gọi, mỗi lần tối đa `TimeoutMs`). Ứng dụng cần timeout tổng ngắn nên dùng `context` hoặc đặt `MaxGetRetries = 0`.
+- `Retry-After` trên 502/503/504 chỉ được dùng khi là số giây nguyên hoặc ngày HTTP trong tương lai, kẹp tối đa 10 giây; giá trị rỗng, 0, âm, thập phân, đã qua hoặc lớn hơn 1 ngày bị bỏ qua.
+- Không bao giờ retry: `POST`/`PUT`/`DELETE`/`PATCH` (lệnh, chuyển tiền, xác thực, OTP), 4xx, 500, 429 (có cơ chế chờ riêng), và lời gọi đã bị huỷ `context`. Mỗi lần retry tạo request mới với token hiện hành, đi qua rate limiter, không refresh token. Hết ngân sách thì bạn nhận đúng lỗi của lần thử cuối.
+- Mỗi lần retry ghi một dòng log INFO dạng `GET retry 1/3 after HTTP 503: waiting 500 ms` (không có URL, query, header hay token).
+- `transport.Request.Retry` là field công khai của gói `transport`, SDK không dùng: `Retry=false` trên `GET` tắt mọi retry; `Retry=true` trên `POST`/`PUT` vẫn replay **timeout** như trước (không bao giờ replay 5xx hay lỗi kết nối), nay chịu trần 5 giây/lần và 15 giây tổng.
+
+### `Accept-Language` (tuỳ chọn)
+
+```go
+config.AcceptLanguage = "vi" // mặc định "" = không gửi header
+```
+
+Một language tag duy nhất (`vi`, `en`, `en-US`; chữ/số/`-`, tối đa 35 ký tự). Server trả tiếng Việt khi có `vi`, nếu không thì tiếng Anh; 403 thiếu scope và 429 luôn tiếng Anh. Giá trị khác (khoảng trắng, ký tự điều khiển, `,`, `;`, `_`, `*`, ký tự ngoài ASCII) trả `*fc.ValidationError` ở lần gọi REST đầu tiên, thông điệp không chứa giá trị. Chỉ áp cho REST, không gửi trên stream/Trading WebSocket.
+
+### Log
+
+Đặt `LogLevel` là `DEBUG`, `INFO` (mặc định), `WARN` (hoặc `WARNING`) hoặc `ERROR`. SDK ghi qua logger nội bộ ra stderr và không nhận logger tuỳ chỉnh từ người dùng, nên không có gì để hiện thực. Mức `WARN` nằm giữa INFO và ERROR: đóng WebSocket với mã khác 1000/1001 (ví dụ 1006 khi mạng đứt) được ghi ở mức WARN; với `LogLevel = "ERROR"` các dòng này bị ẩn. Giá trị `"WARN"` trước đây rơi về INFO, nay là mức thật.
+
 ### Lệnh theo lô (batch)
 
 ```go
@@ -866,7 +962,7 @@ res, err := trading.Trading.PlaceBatchOrders([]tr.BatchPlaceOrderItem{
 res, err = trading.Trading.CancelBatchOrders([]tr.BatchCancelOrderItem{{AccountNo: "1234561", ClientRequestID: "abc"}})
 ```
 
-Tối đa `MaxBatchOrders` lệnh; chỉ cần một lệnh sai là cả lô bị từ chối tại SDK; cả body được ký một lần.
+Tối đa `MaxBatchOrders` lệnh; chỉ cần một lệnh sai là cả lô bị từ chối tại SDK; cả body được ký một lần. Giới hạn: `MaxBatchOrders` mặc định của SDK là **20**; code server (`MaxBatchOrderCount`) mặc định 50; giá trị production chưa xác nhận. Việc đổi mặc định thuộc người có thẩm quyền về hạn mức lệnh: SDK chưa đổi. Nếu server cho phép lô lớn hơn, tăng `config.MaxBatchOrders` một cách có chủ ý.
 
 ### Trading WebSocket
 
@@ -889,10 +985,46 @@ resp, err := svc.PlaceOrder(ctx, "1234561", "VNM", tr.OrderSideBuy, 100, 25.5, t
 ```
 
 - Lệnh làm thay đổi trạng thái cần `PrivateKey`; thiếu key thì lỗi ngay (không gửi).
-- Chữ ký: `WithSignatureEncoding` (`auto` mặc định: base64 trước; bị từ chối 401006/401008/401013 thì gửi lại **một lần** dạng hex và nhớ lại).
+- Chữ ký: `WithSignatureEncoding` (`auto` mặc định: ký dạng **hex**, như REST; `base64`; `hex`). Server từ chối chữ ký (401006/401008/401013) thì trả `*fc.TradingWSError` ngay với mã của server; SDK **không** gửi lại lệnh (ở mọi chế độ), vì gửi lại có thể làm trùng lệnh. Key đăng ký cho chữ ký base64 thì đặt `WithSignatureEncoding(tradingws.EncodingBase64)`.
 - Lệnh bị timeout **không** được gửi lại. Frame từ chối `{"code","msg"}` sau khi upgrade làm `Connect` lỗi. Khi `remaining == 0` SDK chờ `resetMs` (tối đa 2 giây).
 - Chỉ chấp nhận `wss://`. Token không bao giờ xuất hiện trong thông báo lỗi.
 - Sự kiện (order/portfolio): `svc.SubscribeOrderEvents("1234561")`, nhận qua `ws.SetOnEvent(...)`.
+- `serverProcessingTime` (`Response.ServerProcessingTime`, `*float64`, mili-giây) và `receivedTime` chỉ có ở frame trả lời trực tiếp một lệnh, không có ở push, ack subscribe hay frame từ chối. Frame broadcast `{channel, topic, data}` đến qua `SetOnEvent`; `tradingws.TradingEventFromFrame(frame)` lấy kind (order/portfolio/unknown), `Data` giữ nguyên như đã decode; `String()` chỉ in kind vì topic có số tài khoản.
+- `SetOnClose` / `LastCloseInfo` trên `tradingws.Client` và `tradingws.Service`: xem [mục 6.1](#61-thiết-lập-callback). Trading WebSocket không tự kết nối lại và server không resume: tạo lại kết nối rồi subscribe lại.
+
+**Lệnh theo lô có kiểu (WebSocket):**
+
+```go
+res, err := svc.PlaceBatchOrders(ctx, []tr.BatchPlaceOrderItem{
+    {AccountNo: "1234561", Symbol: "VNM", Side: tr.OrderSideBuy, Quantity: 100, Price: 25.5, OrderType: tr.OrderTypeLO},
+})
+res, err = svc.CancelBatchOrders(ctx, []tr.BatchCancelOrderItem{{AccountNo: "1234561", ClientRequestID: "abc"}})
+```
+
+Trả `*trading.BatchOrderResponse` (`BatchRequestID`, `Results[]`; mục huỷ có thêm `ClientCancelID`, `OrderID`). `BatchNewOrders` / `BatchCancelOrders` vẫn trả `*Response` thô. Trên đường WebSocket này `Results[i].Success` chỉ `true` khi JSON là boolean `true` (chuỗi `"true"`, `1`, `null`, object hay thiếu khoá đều là `false`); `result` bất thường cho `Results` rỗng và không báo lỗi. `Success = true` chỉ nghĩa server đã nhận lệnh đó; trạng thái cuối của từng lệnh đến qua sự kiện `order.<account>`. Lệnh bị từ chối (ví dụ 503) trả lỗi sau đúng một frame, không retry. Đường REST giữ cách đọc `Success` linh hoạt như cũ.
+
+**Subscribe có chờ ack:**
+
+```go
+ack, err := svc.SubscribeOrderEventsWithAck(ctx, "1234561", tradingws.WithAckTimeoutMs(5000))
+if err != nil { /* *fc.TradingWSError (server từ chối), *fc.WebSocketError (timeout/đóng), hoặc ctx.Err() */ }
+if ack.Partial { /* xem ack.Rejected, ví dụ [{Denied (account) 1}] */ }
+if ack.Unparsed { /* một phần text ack không nhận ra: kiểm tra lại trạng thái subscribe bằng cách khác */ }
+```
+
+`SubscribeWithAck(ctx, channel, topics, opts...)` của `tradingws.Client`, `SubscribeOrderEventsWithAck` và `SubscribePortfolioEventsWithAck` của `tradingws.Service` chờ ack và trả `*SubscribeAckResult{Method, Channel, Status, Message, Subscribed, Rejected, Partial, Unparsed}`. `Status` chỉ là `"ok"` hoặc `"error"`: ack `error` hoặc status lạ trả `*fc.TradingWSError` với `ErrorCode` `SUBSCRIBE_ERROR`; không có ack trong `WithAckTimeoutMs` (mặc định = timeout request) hoặc đóng kết nối khi đang chờ trả `*fc.WebSocketError`. `Subscribed` và `RejectedCategory.Count` là số; `tradingws.AckCountUnknown` (`-1`) nghĩa là không đọc được. `Message` do SDK dựng từ phần nhận ra được (server ghi tên topic = số tài khoản vào text ack nên SDK không chuyển text đó cho bạn); hãy dùng `Subscribed`/`Rejected`/`Partial`. Ack từ chối một phần vẫn có `Status` `"ok"`; danh mục: `Invalid`, `Denied (scope)`, `Denied (account)`, `Rejected (subscription limit reached)`. Tên topic không bao giờ nằm trong kết quả, lỗi hay log. Các lần gọi chạy lần lượt trên một client; `Subscribe*` cũ không đổi, không chờ và không nằm trong hàng đợi (đừng chạy song song trên cùng channel). `RejectionError` / `Client.Rejection()` vẫn giữ text nguyên văn của server. **Giới hạn:** ack không có `id` nên khớp theo method + channel; nếu một lần hết thời gian, ack đến muộn có thể bị lần subscribe kế cùng channel nhận nhầm: sau timeout hãy chờ và kiểm tra lại trước khi subscribe lại. Kết quả dựa vào text ack của server nên có thể đổi theo phiên bản server.
+
+**`QueryOrderBook` bắt buộc `FromDate` và `ToDate`:**
+
+```go
+resp, err := svc.QueryOrderBook(ctx, tradingws.OrderBookQuery{
+    AccountNo: "1234561", FromDate: "2026/12/01", ToDate: "2026/12/05",
+})
+```
+
+`AccountNo`, `FromDate`, `ToDate` (`YYYY/MM/DD`, `FromDate <= ToDate`) là bắt buộc; thiếu, rỗng hay chỉ khoảng trắng trả `*fc.ValidationError` ngay (không gửi frame) thay vì nhận 400004 từ server. `Symbol`, `OrderStatus`, `PageIndex`, `PageSize` là tuỳ chọn.
+
+Thời gian chờ khi server báo `remaining == 0`: `resetMs` do server gửi được kẹp trong 0..1 giờ trước khi chuyển đổi (trước đây giá trị quá lớn tràn thành thời gian chờ âm và client không bị chặn), rồi vẫn bị kẹp bởi `WithMaxRateLimitWaitMs` (mặc định 2 giây).
 
 ---
 
@@ -1013,8 +1145,11 @@ Package: `github.com/SSI-Securities-Inc/ssi-sdk-go/v3/market`
 | `HighPrice` | `float64` | Giá cao nhất |
 | `LowPrice` | `float64` | Giá thấp nhất |
 | `ClosePrice` | `float64` | Giá đóng cửa |
-| `Volume` | `int` | Khối lượng |
+| `Volume` | `int` | Khối lượng (cắt phần lẻ về 0) |
 | `Value` | `float64` | Giá trị giao dịch |
+| `OpenPriceRaw` / `HighPriceRaw` / `LowPriceRaw` / `ClosePriceRaw` / `ValueRaw` / `VolumeRaw` | `string` | Chuỗi đúng như server gửi (`""` khi thiếu/null); không nằm trong `json.Marshal` |
+
+`MarketIndexSummary`, `SecuritiesSummary` và `SecuritiesInfo` cũng có các trường `...Raw` (xem [CHANGELOG.md](CHANGELOG.md)). `SecuritiesInfo.Index` và `SecuritiesSummary.Ceiling`/`Floor`/`RefPrice` được đánh dấu `Deprecated`: server không gửi các trường này.
 
 **`market.MarketIndexes`** — Thông tin chỉ số
 
@@ -1122,6 +1257,7 @@ Package: `github.com/SSI-Securities-Inc/ssi-sdk-go/v3/market`
 | `AdvanceCashT0` / `AdvanceCashT1` | `float64` | Ứng trước T+0/1 |
 | `HoldSubscription` | `float64` | Giữ đăng ký |
 | `Dividend` | `float64` | Cổ tức chờ về/đã ghi nhận |
+| `HasInterestLoan` / `HasOverdueFeeLoan` / `HasAdvanceCashT0` / `HasAdvanceCashT1` / `HasDividend` | `bool` | `true` khi response có số cho trường tương ứng (phân biệt `0` với "server không gửi") |
 
 **`portfolio.DerivativeAccountBalance`** — Số dư tài khoản phái sinh
 
@@ -1346,6 +1482,9 @@ Package: `github.com/SSI-Securities-Inc/ssi-sdk-go/v3/market`
 | `TotalAsset` | `float64` | Tổng tài sản |
 | `CashBalance` | `float64` | Số dư tiền |
 | `StockValue` | `float64` | Giá trị chứng khoán |
+| `NotifyID` / `ConnectionID` | `string` | ID thông báo / ID kết nối (rỗng khi thiếu hoặc null). `notifyId` lớn hơn 2^53 bị decoder `float64` đọc sai |
+
+Lưu ý: `StreamingTypeFCOOrder` (`"fcoEvent"`) là `eventType` của cập nhật FCO; `ParseTradingMessage` vẫn đưa frame đó về `*stream.FCOOrderUpdateMessage`. Với `stream.OrderStatusMessage`, `Message` luôn là lý do từ chối (`rejectReason`); `ErrorCode` được đọc từ `errorCode` nhưng server hiện để trống.
 
 **`stream.HeartbeatMessage`** — Heartbeat
 
@@ -1370,4 +1509,4 @@ Package: `github.com/SSI-Securities-Inc/ssi-sdk-go/v3/market`
 | `Stream` | `Streaming` | `stream.Streaming` | Streaming realtime qua WebSocket |
 X
 
-Xem thêm: [CHANGELOG.md](CHANGELOG.md) (thay đổi và breaking changes của 3.3.0), [API_METHODS.md](API_METHODS.md) (danh sách method), [AGENT.md](AGENT.md) (hướng dẫn cho AI agent).
+Xem thêm: [CHANGELOG.md](CHANGELOG.md) (thay đổi và breaking changes của 3.4.2), [API_METHODS.md](API_METHODS.md) (danh sách method), [AGENT.md](AGENT.md) (hướng dẫn cho AI agent).

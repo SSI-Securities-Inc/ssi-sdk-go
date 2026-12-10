@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -43,6 +44,10 @@ const (
 	httpStatusErrorThreshold = 400
 )
 
+// HeaderAcceptLanguage is defined here (not in constant.go) and is sent only when
+// Config.AcceptLanguage is set.
+const HeaderAcceptLanguage = "Accept-Language"
+
 // RateLimitInfo holds the last X-RateLimit-Limit / X-RateLimit-Remaining the server sent
 // (nil when the header was absent).
 type RateLimitInfo struct {
@@ -75,6 +80,10 @@ type RestClient struct {
 	initErr     error
 	mu          sync.Mutex
 	rateInfo    RateLimitInfo
+	// sleep and jitter are the wait and the backoff jitter of GET retries. They are unexported
+	// injection points for tests (no real waiting); jitter is not a security value.
+	sleep  func(ctx context.Context, d time.Duration) error
+	jitter func() float64
 }
 
 // NewRestClient builds a client from a normalized copy of config (the caller's Config is never
@@ -104,7 +113,28 @@ func NewRestClient(config *ssi.Config) *RestClient {
 	if ua == "" {
 		ua = DefaultUserAgent
 	}
+	headers := map[string]string{
+		HeaderContentType: ContentTypeJSON,
+		HeaderAccept:      ContentTypeJSON,
+		HeaderUserAgent:   ua,
+	}
+	if err := ssi.ValidateAcceptLanguage(cfg.AcceptLanguage); err != nil {
+		// Fail closed: a bad value is never sent (it could inject a header); every call returns it.
+		if initErr == nil {
+			initErr = err
+		}
+	} else if cfg.AcceptLanguage != "" {
+		headers[HeaderAcceptLanguage] = cfg.AcceptLanguage
+	}
+	if err := ssi.ValidateMaxGetRetries(cfg.MaxGetRetries); err != nil {
+		// Fail closed: an out-of-range retry count is refused, not clamped; every call returns it.
+		if initErr == nil {
+			initErr = err
+		}
+	}
 	return &RestClient{
+		sleep:       sleepCtx,
+		jitter:      rand.Float64,
 		config:      cfg,
 		rateLimiter: ratelimit.New(cfg.RateLimitPerSecond),
 		initErr:     initErr,
@@ -112,11 +142,7 @@ func NewRestClient(config *ssi.Config) *RestClient {
 			Timeout:   time.Duration(cfg.TimeoutMs) * time.Millisecond,
 			Transport: transport,
 		},
-		headers: map[string]string{
-			HeaderContentType: ContentTypeJSON,
-			HeaderAccept:      ContentTypeJSON,
-			HeaderUserAgent:   ua,
-		},
+		headers: headers,
 	}
 }
 
@@ -254,6 +280,11 @@ func errorFor(resp *http.Response, body map[string]interface{}) error {
 	case status == httpStatusUnauthorized || status == httpStatusForbidden:
 		if hasCode && ssi.SmartOTPTerminalCodes[num] {
 			e := ssi.NewSmartOTPRejectedError(message, shown, status, safeBody)
+			e.Headers = headers
+			return e
+		}
+		if status == httpStatusForbidden {
+			e := ssi.NewForbiddenError(message, shown, status, safeBody)
 			e.Headers = headers
 			return e
 		}
@@ -414,9 +445,19 @@ func isTimeoutError(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+// rateWaitMaxExponent bounds the 429 wait doubling (far above ssi.RateLimitMaxWaitMs already).
+const rateWaitMaxExponent = 20
+
 // rateWait is how long to wait after a 429 in milliseconds (Retry-After, else 1s doubling), or
 // ok=false to give up.
 func rateWait(e *ssi.RateLimitError, attempt int) (waitMs int, ok bool) {
+	// The exponent is capped before the shift: a negative attempt would become a huge uint (shift
+	// gives 0, a hot loop) and a large one would overflow. 1000<<20 still fits a 32-bit int.
+	if attempt < 0 {
+		attempt = 0
+	} else if attempt > rateWaitMaxExponent {
+		attempt = rateWaitMaxExponent
+	}
 	wait := ssi.RateLimitDefaultWaitMs << uint(attempt)
 	if e.RetryAfterMs != nil && *e.RetryAfterMs > 0 {
 		wait = *e.RetryAfterMs
@@ -425,8 +466,10 @@ func rateWait(e *ssi.RateLimitError, attempt int) (waitMs int, ok bool) {
 }
 
 // Do sends a request: it honours the server's rate-limit headers, waits out a 429 on a GET (at
-// most RateLimitMaxRetries times, never longer than RateLimitMaxWait), and retries timeouts
-// with exponential backoff only when the request is replayable (GET unless forced).
+// most RateLimitMaxRetries times, never longer than RateLimitMaxWait), and retries a GET on a
+// transient failure (502/503/504, connection error, timeout) up to Config.MaxGetRetries times
+// with exponential backoff. A POST/PUT/DELETE/PATCH is never retried on 5xx or a connection
+// error; a timeout is replayed for it only when Request.Retry forces it.
 func (c *RestClient) Do(ctx context.Context, req Request) (map[string]interface{}, error) {
 	if c.initErr != nil {
 		return nil, c.initErr
@@ -440,13 +483,17 @@ func (c *RestClient) Do(ctx context.Context, req Request) (map[string]interface{
 	if err != nil {
 		return nil, err
 	}
+	safe := isSafeMethod(req.Method)
+	// One budget per logical request, shared across the 429 loop; a 429 wait is not counted in it.
+	budget := newRetryBudget(safe, replayable || (safe && req.Retry == nil), c.config.MaxGetRetries,
+		c.config.MaxRetries, c.config.RetryDelayMs, c.jitter)
 
 	attempt := 0
 	for {
 		if err := c.rateLimiter.AcquireCtx(ctx); err != nil {
 			return nil, err
 		}
-		result, err := c.withTimeoutRetry(ctx, req, baseURL, replayable)
+		result, err := c.withRetry(ctx, req, baseURL, safe, budget)
 		if err == nil {
 			return result, nil
 		}
@@ -465,25 +512,44 @@ func (c *RestClient) Do(ctx context.Context, req Request) (map[string]interface{
 	}
 }
 
-func (c *RestClient) withTimeoutRetry(ctx context.Context, req Request, baseURL string, replayable bool) (map[string]interface{}, error) {
-	maxRetries := c.config.MaxRetries
-	if maxRetries < 0 {
-		maxRetries = 0
-	}
-	for attempt := 0; ; attempt++ {
+// withRetry runs the request and replays it while the failure is transient and the budget allows.
+// Every replay is a NEW request (headers and the current token are read again, no lock is held
+// while waiting) and takes a rate-limiter token like any other call. The token is not refreshed
+// here. When the budget is spent, the error of the LAST attempt is returned unchanged.
+func (c *RestClient) withRetry(ctx context.Context, req Request, baseURL string, safe bool, budget *retryBudget) (map[string]interface{}, error) {
+	for {
 		result, err := c.once(ctx, req, baseURL)
 		if err == nil {
 			return result, nil
 		}
-		if !replayable || !isTimeoutError(err) || ctx.Err() != nil || attempt >= maxRetries {
+		cause, ok := classifyRetry(ctx, err, safe, time.Now())
+		if !ok {
 			return nil, err
 		}
-		delay := time.Duration(c.config.RetryDelayMs) * time.Millisecond << uint(attempt)
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(delay):
+		waitMs, ok := budget.take(cause)
+		if !ok {
+			return nil, err
 		}
+		// Log the attempt number, the status and the wait only: no URL, query, header or body.
+		restLog.Info("%s retry %d/%d after %s: waiting %d ms", req.Method, budget.used, budget.maxTotal,
+			describeRetryCause(cause), waitMs)
+		if serr := c.sleep(ctx, time.Duration(waitMs)*time.Millisecond); serr != nil {
+			return nil, serr
+		}
+		if aerr := c.rateLimiter.AcquireCtx(ctx); aerr != nil {
+			return nil, aerr
+		}
+	}
+}
+
+func describeRetryCause(c retryCause) string {
+	switch c.kind {
+	case retryServerStatus:
+		return "HTTP " + strconv.Itoa(c.status)
+	case retryTimeout:
+		return "timeout"
+	default:
+		return "connection error"
 	}
 }
 
