@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/SSI-Securities-Inc/ssi-sdk-go/v3/internal/util"
 )
@@ -92,8 +93,7 @@ func rowMaps(data []interface{}) []map[string]interface{} {
 
 // DownloadDataRequest is a bulk download data request.
 //
-// Deprecated: the server has GET data/file and GET data/download, but this SDK does not
-// support them yet, so nothing uses this model.
+// Deprecated: nothing uses this model. Use the DownloadOHLC* methods, which return []OHLCFile.
 type DownloadDataRequest struct {
 	Symbol    string    `json:"symbol"`
 	Timeframe Timeframe `json:"timeFrame"`
@@ -175,6 +175,29 @@ type OHLCData struct {
 	// formats it as a decimal (up to 10 decimal digits), so it can have a fraction; the int
 	// Volume above drops the fraction (toward zero) and is approximate beyond 2^53.
 	VolumeRaw string `json:"-"`
+}
+
+// OHLCFile is one Parquet file written (or found already there) by a DownloadOHLC* method.
+//
+// The file is exactly what the server sent. It covers the whole PeriodStart..PeriodEnd, which is
+// wider than the range you asked for (a 1m file is a Monday-Sunday week, a 15m file a calendar
+// month, the 1d file all of the symbol's history), so filter the rows yourself. The SDK does not
+// read Parquet. It holds no download link, token or header.
+type OHLCFile struct {
+	// Path is the absolute path of the file, inside the destination directory.
+	Path   string `json:"path"`
+	Symbol string `json:"symbol"`
+	// Timeframe is 1m, 15m or 1d (DownloadOHLCDailyHistory).
+	Timeframe Timeframe `json:"timeframe"`
+	// PeriodStart and PeriodEnd are the first and last day the file covers (UTC midnight, date
+	// only). Both are nil for the 1d file, which has no period.
+	PeriodStart *time.Time `json:"periodStart"`
+	PeriodEnd   *time.Time `json:"periodEnd"`
+	// SizeBytes is the bytes written, or the size of the file that was already there.
+	SizeBytes int64 `json:"sizeBytes"`
+	// AlreadyExisted is true when the file was already there and overwrite was off, so nothing was
+	// downloaded; false when it was downloaded (also when it replaced an older file).
+	AlreadyExisted bool `json:"alreadyExisted"`
 }
 
 func OHLCDataFromList(data []interface{}) []OHLCData {

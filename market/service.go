@@ -1,6 +1,7 @@
 package market
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -32,6 +33,7 @@ const (
 	epDataSecuritiesSummary = "/api/v3/data/securitiesSummary"
 	epDataMasterData        = "/api/v3/data/masterdata"
 	epDataCorporateActions  = "/api/v3/data/corporateActions"
+	epDataFile              = "/api/v3/data/file"
 
 	// corporateActions: one request spans at most 5 days; pageSize must be one of
 	// corporateActionsPageSizes; language is one of corporateActionsLanguages.
@@ -42,14 +44,20 @@ const (
 		"request 1d bars and aggregate them client-side instead"
 )
 
-// ErrNotImplemented is returned by the bulk OHLC download methods. The server has GET data/file
-// and GET data/download, but this SDK does not support them yet, so these methods stay
-// unimplemented.
+// ErrNotImplemented was returned by the removed DownloadOHLC1Minute and DownloadOHLC1Day. The
+// variable stays so code that refers to it still compiles; the SDK no longer returns it.
+//
+// Deprecated: no longer returned. It will be removed in the next major version.
 var ErrNotImplemented = errors.New("OHLC download is not implemented yet")
 
 // Service provides market data operations.
 type Service struct {
 	rest *transport.RestClient
+
+	// now and sleep are injection points for tests of the file download (the clock that decides
+	// "today" in Vietnam, and the wait between retries). nil means time.Now and a real wait.
+	now   func() time.Time
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 func NewService(rest *transport.RestClient) *Service {
@@ -303,22 +311,6 @@ func (s *Service) GetOHLCAll(symbol string, tf Timeframe, q OHLCQuery) ([]OHLCDa
 		}
 	}
 	return bars, nil
-}
-
-// DownloadOHLC1Minute is not implemented: the server has GET data/file and GET data/download,
-// but this SDK does not support them yet.
-//
-// Deprecated: use GetOHLCAll or IterOHLC.
-func (s *Service) DownloadOHLC1Minute(symbol string) ([]OHLCData, error) {
-	return nil, ErrNotImplemented
-}
-
-// DownloadOHLC1Day is not implemented: the server has GET data/file and GET data/download,
-// but this SDK does not support them yet.
-//
-// Deprecated: use GetOHLCAll or IterOHLC.
-func (s *Service) DownloadOHLC1Day(symbol string) ([]OHLCData, error) {
-	return nil, ErrNotImplemented
 }
 
 func (s *Service) historical(symbol, fromDate, toDate string, tf Timeframe, page, size int) ([]OHLCData, error) {

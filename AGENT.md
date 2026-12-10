@@ -78,7 +78,7 @@ Fields in declaration order:
 | `MaxGetRetries` | `int` | `3` (`fc.DefaultMaxGetRetries`) | `0` = GET retry OFF (timeouts included) | `0..10` (`fc.MaxAllowedGetRetries`). Out of range: the first REST call returns `*ValidationError` ("MaxGetRetries must be between 0 and 10") and sends nothing. Check early with `fc.ValidateMaxGetRetries(n)`. See 2.2. |
 | `RetryDelayMs` | `int` | `2000` (`fc.DefaultRetryDelayMs`) | `0` | Base of the timeout retry wait (`RetryDelayMs * 2^(n-1)`, at most 5 s each) and of the stream reconnect backoff (50 ms to 60 s). |
 | `RateLimitPerSecond` | `int` | `10` (`fc.DefaultRateLimitPerSecond`) | `0` = unlimited | Your own client-side REST ceiling. The server's advertised `X-RateLimit-Limit` can only lower it. |
-| `LogLevel` | `string` | `"INFO"` | `""` = INFO | `DEBUG`, `INFO`, `WARN` (alias `WARNING`), `ERROR`, any case; anything else is INFO. Process-wide (the SDK logger is global) and written to standard error. |
+| `LogLevel` | `string` | `"INFO"` | `""` = INFO | `DEBUG`, `INFO`, `WARN` (alias `WARNING`), `ERROR`, any case; anything else is INFO. Process-wide (the SDK logger is global) and written to standard error. `DEBUG` also prints one masked request line and one masked response line for every REST call (see 2.4); do not enable it in production. |
 | `MaxBatchOrders` | `int` | `20` (`fc.MaxBatchOrders`) | `< 1` -> 20 | Most orders in one batch call (REST and trading WebSocket); a bigger batch is refused locally with `*ValidationError`. 20 is the SDK default; the server code defaults to 50 and the production value is not confirmed. |
 | `Proxy` | `string` | `""` | `""` | Proxy URL for REST and the stream WebSocket. Invalid URL: `*ValidationError` ("Proxy is not a valid URL") on the first REST call. The trading WebSocket does not read it (it uses the standard `HTTPS_PROXY` / `HTTP_PROXY` environment variables). |
 | `UserAgent` | `string` | `""` | `""` | `User-Agent` for REST and the trading WebSocket upgrade; empty uses `fc.DefaultUserAgent` (a browser-like string; the gateway firewall answers 403 to a bare library one). Also copied into order payloads. |
@@ -86,6 +86,7 @@ Fields in declaration order:
 | `AutoReconnect` | `bool` | `true` | `false` | The stream reconnects after the server closes or the socket drops. Does not apply to the trading WebSocket (it never reconnects). |
 | `OTPPollIntervalMs` | `int` | `5000` (`fc.DefaultOTPPollIntervalMs`) | `<= 0` -> 5000 | Wait between Smart OTP polls. |
 | `OTPPollMaxWaitMs` | `int` | `60000` (`fc.DefaultOTPPollMaxWaitMs`) | `<= 0` -> 60000 | Total Smart OTP polling time. |
+| `DownloadHosts` | `[]string` | `nil` (empty) | `nil` | Hosts (`host` or `host:port`, port 443 when omitted) that may serve an OHLC file download link, besides the host name and port of `APIURL`. A link is accepted only when both its host and its port match (a link without a port counts as 443 for https). Empty allows only the `APIURL` host name and port. An IP literal is accepted only when that exact host and port are listed here; equal to the `APIURL` host is not enough. At most `fc.MaxDownloadHosts` (16) entries; each ASCII, no scheme, path, user info or space. Invalid: `*ValidationError` on the first REST call; `fc.ValidateDownloadHosts(hosts)` checks early. Set it only in `Config` (there is no option). Needed only when the download server is not at the `APIURL` host and port. |
 
 Methods: `NewConfig(clientID string) *Config`, `(*Config) Normalized() *Config`, `(*Config) TradingAPIURL() (string, error)`, `(*Config) TradingWSURL() string`, `(Config) String() string`, `(Config) GoString() string`.
 
@@ -116,6 +117,47 @@ Pass them to `tradingws.TradingWS(ctx, auth, opts...)` or `tradingws.NewClient(u
 | `WithUserAgent(ua string)` | SDK browser-like UA (`TradingWS` passes `Config.UserAgent`) | `User-Agent` of the upgrade request. |
 
 Per-call option of `SubscribeWithAck`: `WithAckTimeoutMs(ms int)` (`AckOption`), > 0 and at most 2147483647, default the request timeout; out of range gives `*fc.ValidationError` before anything is sent.
+
+### 2.4 DEBUG log of REST requests and responses
+
+**Warning: DEBUG logs contain business data such as order contents and balances even though secrets are masked; do not enable DEBUG in production, and treat DEBUG logs as sensitive.**
+
+- **Enable:** `cfg.LogLevel = "DEBUG"` (any case). The level is process-wide and the lines go to standard error. At any other level (default INFO) nothing extra is printed and no masking work is done. This covers the REST client only, not the WebSockets.
+- **Two lines per HTTP send:** a request line `-->` before the request is sent and a response line `<--` after the body was read. Fields, in order: `METHOD`, path (no query), `query="..."` (URL-decoded, masked; `-` when empty), `headers={...}`, `body=...` (`-` when empty), `size=<bytes>`; the response adds `status=<code> ms=<elapsed>`. There is no separate trace-id field: a request or trace id the server sends shows in the response headers when it is one of the shown headers (`X-Request-Id`, `X-Correlation-Id`, `X-Trace-Id`, `Traceparent`, `Request-Id`, `X-Amzn-Requestid`, `X-Amzn-Trace-Id`). A call with no response prints `<-- METHOD path error=<kind> ms=<elapsed>` with a fixed kind (`canceled`, `TLS_verification_error`, `timeout`, `connection_error`, `read_error`); never the error text. A replay of the same call (GET retry, 429 wait) adds ` try=2`, ` try=3`... at the end of its lines.
+- **Example** (fake values; each real line also starts with the logger prefix, for example `2026-12-09 19:00:00.123 DEBUG [ssi_sdk.transport.rest]: `. Header names, query parameters and the keys of a body built from a Go map are printed in alphabetical order; every request carries `User-Agent`, and a GET also `Content-Type`):
+
+```text
+--> POST /api/v3/trading/order query=- headers={"Accept":"application/json","Authorization":"Bearer [redacted]","Content-Type":"application/json","User-Agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36","X-Custom":"[redacted]"} body={"account":"***789","code":"[redacted]","price":70000,"quantity":100,"symbol":"VNM"} size=87
+<-- POST /api/v3/trading/order status=200 ms=41 size=99 headers={"Content-Length":"99","Content-Type":"application/json","Date":"Wed, 09 Dec 2026 12:19:27 GMT","Set-Cookie":"[redacted]","X-Request-Id":"req-0001"} body={"code":200,"msg":"ok","data":{"orderId":"123456","accountNo":"***789","token":"[redacted]"}}
+```
+
+- **OHLC file download** (`DownloadOHLC*`, which makes several requests): every request is printed, tagged `[seg i/N]` (list request i of N planned) and `[file k/M]` (file k of the M files of that segment; a file that already exists is counted but makes no request). A new link asked for during a retry carries both tags, and `try=k` counts the attempts of one file. The list step (`data/file`) is printed in full, masked, with every `dataLink` as `"[redacted]"`. The download step (`data/download`) prints metadata only: no query, no headers, no body, no link, no file name, no content; `size` is the number of bytes written.
+
+```text
+--> [seg 1/1] GET /api/v3/data/file query="fromDate=2026/01/05&symbol=SSI&timeFrame=1m&toDate=2026/02/28" headers={"Accept":"application/json","Authorization":"Bearer [redacted]","Content-Type":"application/json","User-Agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"} body=- size=0
+<-- [seg 1/1] GET /api/v3/data/file status=200 ms=84 size=128 headers={"Content-Length":"128","Content-Type":"application/json","Date":"Wed, 09 Dec 2026 12:19:19 GMT"} body={"code":200,"msg":"OK","files":[{"date":"2026-01-05","dataLink":"[redacted]"}]}
+--> [seg 1/1][file 1/1] GET /api/v3/data/download query=- headers={} body=- size=0
+<-- [seg 1/1][file 1/1] GET /api/v3/data/download status=200 ms=412 size=1048576
+```
+
+- **What is masked (replaced by `[redacted]`):**
+  - Headers: only an allowlist shows its value (`Content-Type`, `Content-Length`, `Content-Encoding`, `Accept`, `Accept-Language`, `Accept-Encoding`, `User-Agent`, `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Date`, `Cache-Control` and the id headers above); any other header shows its name only. `Authorization` and `Proxy-Authorization` show `Bearer [redacted]` (anything else: `[redacted]`).
+  - By name, in JSON, query, path and header values (case, `_`, `-` and spaces ignored, matched as a substring, so a little too much can be masked): password, secret, token (not `tokenType`), key, signature, OTP, PIN, session, authorization, cookie, `dataLink`, transaction id, credential, `clientId`, `deviceId`, `username`, and customer identity or ID-number fields. A sensitive key whose value is an object or array is replaced whole.
+  - An account number (`account`, `accountNo`, `accountNumber`, custody and sub-account names) keeps its last 3 characters (`***789`); a value of 3 characters or fewer is masked completely.
+  - `Bearer <token>`, a JWT-shaped value and the user info, query and fragment of a URL inside text. Up to 3 layers of escaping (`\uXXXX`, `\"`, `%XX`) are undone for a second scan.
+  - Request and response bodies of the authentication endpoints (paths under `/api/v3/auth/`, including token refresh) show `[redacted: auth body]`.
+  - The key `code` is masked only in the request body of a call under `/api/v3/trading/` (the FCO code).
+  - Business data (symbols, prices, quantities, order ids, balances) is NOT masked.
+- **Fail closed:** when masking fails or runs over its 250 ms budget the field shows `[redacted: unable to log body]` (or `[redacted: unable to log headers]`, `[redacted: unable to log query]`; a path shows `[redacted]`). The same for JSON nested more than 64 levels, a body that claims to be JSON but does not parse and names something sensitive, and a request under `/api/v3/trading/` whose JSON does not parse. A line that cannot be built is not printed.
+- **Size limits:** path, query, headers and body are each cut to 4096 bytes after masking, with ` [truncated N bytes]` added. A body over 4 MiB is not looked at (`[body skipped: N bytes]`); a body whose `Content-Type` is not JSON, text, XML or a form shows `[binary N bytes]`.
+- **Known limits of the masking:**
+  - JSON nested through 6 or more levels (a JSON text inside a string of another JSON text; the plain text is level 1) can leave a secret in the query, path or a header (in a body, from 7 levels).
+  - A secret that contains an encoded `&` in the query is cut: `token=A%26B` shows as `token=[redacted]&B`.
+  - Broken JSON syntax in the query, path or a header (for example `{"token";"V"}`) may not be masked.
+  - `Basic <credential>` outside the `Authorization` header is not masked.
+  - Prose that contains a sensitive word can be masked too much (`Bearer bonds`, `key: lime pie`).
+  - A body that claims to be JSON, does not parse and contains a common word such as `key`, `pin` or `session` is not shown at all.
+  - The server's `msg` text and `ResponseBody` of an error are not masked by this feature: server content can reach `Error()` and the ERROR log lines. Do not log `ResponseBody`.
 
 ---
 
@@ -224,7 +266,10 @@ No OTP needed. Every list function returns `*fc.APIError` when the body is an ob
 | `GetOHLC1WeekHistorical`, `GetOHLC1MonthHistorical` | same | - | **Deprecated**: always `*ValidationError` (server error 400210). Request 1-day bars and aggregate. |
 | `GetOHLCAll` | `symbol string, tf Timeframe, q OHLCQuery` | `[]OHLCData` | Every page. `OHLCQuery{FromDate, ToDate string; Size int; Ascending bool}`: dates default to today, `Size` defaults to 1000, `Ascending` returns oldest first. |
 | `IterOHLC` | `symbol string, tf Timeframe, q OHLCQuery, yield func(OHLCData) bool` | `error` only | Page after page, newest first; stops at the first empty or short page. Return `false` from `yield` to stop. |
-| `DownloadOHLC1Minute`, `DownloadOHLC1Day` | `symbol string` | `[]OHLCData` | **Deprecated**: always `market.ErrNotImplemented` (the server has `GET data/file` and `GET data/download`; this SDK does not support them yet). Use `GetOHLCAll` / `IterOHLC`. |
+| `DownloadOHLCByDate` | `ctx context.Context, symbol string, tf Timeframe, date, destDir string, opts ...DownloadOption` | `[]OHLCFile` | Parquet file(s) that cover one day (`yyyy/MM/dd`). `tf` is `1m` or `15m`. Same as `DownloadOHLCByRange(date, date)`. See "OHLC file download" below. |
+| `DownloadOHLCByRange` | `ctx context.Context, symbol string, tf Timeframe, fromDate, toDate, destDir string, opts ...DownloadOption` | `[]OHLCFile` | Files for `fromDate`..`toDate` (`yyyy/MM/dd`, inclusive; `toDate` not after today in Vietnam). `tf` is `1m` or `15m`. |
+| `DownloadOHLCByYear` | `ctx context.Context, symbol string, tf Timeframe, year int, destDir string, opts ...DownloadOption` | `[]OHLCFile` | Files of one calendar year; the current year stops at today in Vietnam, a later year is refused. `tf` is `1m` or `15m`. |
+| `DownloadOHLCDailyHistory` | `ctx context.Context, symbol, destDir string, opts ...DownloadOption` | `[]OHLCFile` | The single `1d` file: all daily history of the symbol. The only way to get `1d` files. |
 | `GetIndexes()` | - | `[]MarketIndexes` | |
 | `GetIndexesByBoard` | `board Board` | `[]MarketIndexes` | |
 | `GetIndexSummary` | `index string` | `*MarketIndexSummary` | `nil, nil` when none. |
@@ -244,6 +289,17 @@ No OTP needed. Every list function returns `*fc.APIError` when the body is an ob
 | `GetCorporateActionsHistorical` | `fromDate, toDate string, opts ...CorporateActionsOption` | `[]CorporateAction` | `yyyy/MM/dd`, `toDate` at most 5 days after `fromDate`; every page fetched. |
 
 Options: `market.WithCorporateActionsSymbol(symbol string)` (alphanumeric, at most 20 characters; default all securities), `market.WithCorporateActionsLanguage(language string)` (`"vn"` default, or `"en"`). Constructor: `market.NewService(rest *transport.RestClient)`. Parsers: `OHLCDataFromList`, `MarketIndexesFromList`, `MarketIndexSummaryFromList`, `SecuritiesInfoFromList`, `SecuritiesSummaryFromList`, `MasterDataFromList`, `CorporateActionsFromList` (all `func([]interface{}) []T`), `DownloadDataFromMap` (deprecated). Request types with `ToMap() map[string]string`: `OHLCRequest`, `MarketIndexesRequest`, `MarketIndexSummaryRequest`, `SecuritiesInfoRequest`, `SecuritiesSummaryRequest`, `MasterDataRequest`, `CorporateActionsRequest`, `DownloadDataRequest` (deprecated). `BoardFromValue(raw string) (Board, bool)`, `AllowedTimeframes map[Timeframe]bool`.
+
+**OHLC file download.** Not checked against the real server (built from the FastConnect source code of this version). Rules the code enforces:
+
+- Timeframe: `1m` and `15m` for `DownloadOHLCByDate` / `ByRange` / `ByYear`; `1d` is refused there with `*ValidationError` and comes only from `DownloadOHLCDailyHistory`. The SDK asks the server for one-time links itself and downloads them; you never see a link.
+- The SDK saves each Parquet file exactly as the server sends it and does not read it. A `1m` file is a whole Monday-Sunday week, a `15m` file a whole calendar month, the `1d` file all history, so a file can hold rows outside the range you asked for: filter them yourself. No data in the range: empty slice, no error.
+- Arguments (checked before anything is sent or written, `*ValidationError`): `symbol` 1-12 ASCII letters/digits (upper-cased); dates `yyyy/MM/dd`, real dates, `fromDate` not after `toDate`, `toDate` not after today in Vietnam (UTC+7); `year` from 1 to the current year; `destDir` not empty or blank. A `1m` range longer than two months is split into several `data/file` requests (one per part); `15m` and `1d` always need one. `WithMaxRequests` (default 60) caps only that planned count: a call that needs more is refused before anything is sent, and a new link asked for during a retry is not counted. The current year stops at today (Vietnam time).
+- Options (last argument, `...market.DownloadOption`): `WithOverwrite(bool)` default `false`; `WithMaxFileBytes(int64)` default 2 GiB; `WithMaxRequests(int)` default 60; `WithFileDeadline(time.Duration)` default 30 minutes per file (all attempts, waits and new links together; when it runs out the call stops with `*APIError`, no retry). A value of 0 or less: `*ValidationError`.
+- Files: created in `destDir` (made when missing) under names the SDK builds (`SYMBOL_1m_ddMMyyyy.parquet`, `SYMBOL_15m_MMyyyy.parquet`, `SYMBOL.parquet`), mode `0600` (applies on Unix only), written to a hidden `.part` file and renamed when complete. A `.part` file can stay behind only if the process is killed. With `WithOverwrite(false)` an existing file is kept (`AlreadyExisted = true`, nothing downloaded), so the file of the current period (this week, this month, the `1d` file) can lack the newest data: pass `WithOverwrite(true)` to refresh it. A destination that exists and is not a regular file, or an unusable `destDir`: `*ValidationError`.
+- Files are downloaded one after the other. The first failure stops the call and returns no files (not even the finished ones); finished files stay on disk, so running the same call again with overwrite off continues. Cancel with `ctx` (`ctx.Err()` is returned).
+- Security: the download link carries a token, so the SDK never logs it, returns it or puts it in an error, and never gives you the link. The access token is sent only to a link whose host and port match `APIURL`, or to a host and port listed in `Config.DownloadHosts` (an IP literal only when that exact host and port are listed). Redirects are not followed. A TLS or certificate error is not retried. Do not turn off TLS verification to work around it.
+- Errors: `*ValidationError` for bad input and an unusable destination; `*APIError` for server, size-limit and file-deadline failures, for a connection failure in the download step, and for a failed write of the received bytes into the temporary file (a network failure in the `data/file` list step is not an `*APIError`: it is an error with the fixed text `GET /api/v3/data/file failed: <connection error|timeout|TLS verification error|canceled>`, see 8 rule 3); `*ForbiddenError` / `*RateLimitError` as usual. A local file failure in the other steps (cannot create the temporary file in `destDir`, cannot inspect an existing destination file, refusing an unsafe file name or a file path that resolves outside `destDir`, cannot flush, close or move the finished file into place) is a plain `*SSIError`, not `*ValidationError` and not `*APIError`. The name is built by the SDK, so the name and path refusals are safety checks, not something your input normally triggers: `errors.As` to those two does not match it, and it is not retried. Server codes: `403214` (token wrong, expired or used) gets one new link, then `*ForbiddenError`; `429212` (too many parallel downloads) waits (`Retry-After`, else 1 s doubling, over 30 s it is returned) and retries the same link; any other 429 is `*RateLimitError` and final; `503207` (token state unknown) and a broken transfer retry after a backoff with a new link; `404214` (file not found) is a final `*APIError`. At most 3 attempts per file. A `files` list that is missing or null in the answer is an error.
 
 ### 4.4 Account and portfolio (`trading.Account`, `trading.Portfolio`)
 
@@ -419,7 +475,7 @@ Package functions: `BuildCommand(method, paramsText, privateKey, requestID strin
 
 ### 4.9 Root package (`fc`) helpers and `transport`
 
-Validators (return `*fc.ValidationError`; nothing is sent): `ValidateMaxGetRetries(n int) error`, `ValidateAcceptLanguage(tag string) error`, `ParseDateArg(value, fieldName string, allowTime, timeRequired bool) (time.Time, error)`, `RequireDateRange(from, to string, allowTime, timeRequired bool, maxDays int) error` (`maxDays <= 0` = no cap), `RequireNonEmpty(value, fieldName string)`, `RequireEmpty(value, fieldName string)`, `RequireExactlyOne(first, second, firstName, secondName string)`, `RequireIn(value string, allowed []string, fieldName string)`, `RequirePositive(value float64, fieldName string)`, `RequireNonNegative(value float64, fieldName string)`, `RequireSymbol(value, fieldName string)`. Error constructors (useful in tests): `NewSSIError`, `NewAPIError`, `NewAuthenticationError`, `NewForbiddenError`, `NewRateLimitError`, `NewReauthenticationRequiredError`, `NewSmartOTPPendingError`, `NewSmartOTPRejectedError`, `NewDuplicateRequestError`, `NewValidationError`, `NewWebSocketError`, `NewTradingWSError`. `LookupServerErrorCode(code int) (ServerErrorCode, bool)`.
+Validators (return `*fc.ValidationError`; nothing is sent): `ValidateMaxGetRetries(n int) error`, `ValidateAcceptLanguage(tag string) error`, `ValidateDownloadHosts(hosts []string) error`, `ParseDateArg(value, fieldName string, allowTime, timeRequired bool) (time.Time, error)`, `RequireDateRange(from, to string, allowTime, timeRequired bool, maxDays int) error` (`maxDays <= 0` = no cap), `RequireNonEmpty(value, fieldName string)`, `RequireEmpty(value, fieldName string)`, `RequireExactlyOne(first, second, firstName, secondName string)`, `RequireIn(value string, allowed []string, fieldName string)`, `RequirePositive(value float64, fieldName string)`, `RequireNonNegative(value float64, fieldName string)`, `RequireSymbol(value, fieldName string)`. Error constructors (useful in tests): `NewSSIError`, `NewAPIError`, `NewAuthenticationError`, `NewForbiddenError`, `NewRateLimitError`, `NewReauthenticationRequiredError`, `NewSmartOTPPendingError`, `NewSmartOTPRejectedError`, `NewDuplicateRequestError`, `NewValidationError`, `NewWebSocketError`, `NewTradingWSError`. `LookupServerErrorCode(code int) (ServerErrorCode, bool)`.
 
 `transport` (low level; the facades build these for you): `NewRestClient(cfg) *RestClient` with `Do(ctx, Request)`, `Request(method, path, params, jsonBody, content, headers)`, `Get`, `Post`, `Put`, `Delete`, `RateLimit() RateLimitInfo`, `SetAuthHeader`, `ClearAuthHeader`, `Config()`, `PrivateKey()`, `Close()`; `Request{Method, Path, Params, Query, JSON, Content, Headers, Retry *bool}` (`Retry` nil = GET only); `NewWebSocketClient(cfg, opts ...WSOption)` with `Connect()`, `ConnectContext(ctx)`, `Disconnect()`, `Send(map[string]interface{}) error`, `On(channel, handler)`, `Off(channel, handler)`, `SetToken`, `SetOnState`, `SetOnClose`, `LastCloseInfo`, `LastError`, `IsConnected`, `ReconnectCount`, `Wait`; options `WithAutoReconnect(bool)`, `WithTokenProvider(TokenProvider)`, `WithExpiryProvider(func() float64)`. Types `CloseInfo`, `ConnectionEvent`, `MessageHandler`, `RateLimitInfo`, `RejectionKind` (`RejectionAuth`, `RejectionRateLimited`, `RejectionTransient`), `SubscriptionBook` (`Record(request)`, `Requests()`, `Clear()`), `TokenProvider func(forceRefresh bool) (string, error)`, `WSOption`. Functions: `NewCloseInfo`, `CloseInfoFromError`, `AckErrorCategory`, `BackoffDelayMs`, `DecodeMessage`, `IsAck`, `MsUntilRefresh`, `RateLimitWaitMs`, `RoutesOf`, `SplitRequest`, `SplitSubscriptions`, `ClassifyRejection`, `NewSubscriptionBook`. Constants: `CloseMaxReasonRunes` (120), `CloseMaxReasonBytes` (123), `CloseAbnormalClosure` (1006), `HeaderAcceptLanguage`, and header names re-exported from the root package.
 
@@ -445,6 +501,7 @@ Conventions: market data models have `json` tags (wire names in parentheses wher
 - `SecuritiesSummary`: `Symbol`, `TradingDate string`; `float64`: `PriceChange`, `PriceChangePercent` (`priceChangePercentage`), `OpenPrice` (`open`), `HighPrice` (`high`), `LowPrice` (`low`), `ClosePrice` (`close`), `AveragePrice` (`average`), `TotalMatchValue`, `TotalTradeBuy`, `TotalTradeSell`, `TotalForeignBuyValue`, `TotalForeignSellValue`, `TotalDealValue`, `OpenInterest`, `SettlementPrice`; `int`: `TotalMatch`, `TotalBuy`, `TotalSell`, `TotalForeignBuy`, `TotalForeignSell`, `RemainForeignRoom`, `TotalForeignRoom`, `TotalDeal`; `Ceiling`, `Floor`, `RefPrice *float64` (**Deprecated**: never sent, always nil; use `GetMasterData`). Raw (15): `PriceChangeRaw`, `PriceChangePercentRaw`, `OpenPriceRaw`, `HighPriceRaw`, `LowPriceRaw`, `ClosePriceRaw`, `AveragePriceRaw`, `TotalMatchValueRaw`, `TotalTradeBuyRaw`, `TotalTradeSellRaw`, `TotalForeignBuyValueRaw`, `TotalForeignSellValueRaw`, `TotalDealValueRaw`, `OpenInterestRaw`, `SettlementPriceRaw`.
 - `MasterData`: `Board Board`, `Symbol`, `TradingDate string`, `Ceiling`, `Floor`, `RefPrice float64` (no Raw).
 - `CorporateAction`: `Symbol`, `EventTitle`, `ExrightDate`, `RecordDate`, `IssueDate`, `Exchange`, `Ratio`, all `string` as sent (dates stay `yyyy/MM/dd` text, `Ratio` is not parsed; blank, null or missing = `""`).
+- `OHLCFile` (result of the `DownloadOHLC...` functions): `Path string` (absolute, inside `destDir`), `Symbol string`, `Timeframe Timeframe` (`1m`, `15m` or `1d`), `PeriodStart`, `PeriodEnd` (`*time.Time`, first and last day the file covers, UTC midnight, date only; both `nil` for `1d`), `SizeBytes int64`, `AlreadyExisted bool` (true: the file was already there and overwrite was off, nothing downloaded). No link, token or header.
 - `OHLCQuery`: see 4.3. **Deprecated**: `DownloadData{Data, TotalCount}`, `DownloadDataRequest{Symbol, Timeframe}`.
 
 ### 5.3 Account and portfolio
@@ -538,7 +595,7 @@ All embed `SSIError{Message, Code string; StatusCode int; ResponseBody map[strin
 | `WebSocketError` | `SSIError` | WebSocket failures: not connected, send failure, timeout waiting for a reply, socket closed while waiting (message includes `code N, reason "..."` when known). |
 | `TradingWSError` | `WebSocketError` | Error frame or refusal from the trading WebSocket: `Status int`, `ErrorCode string`, `ServerMessage string`. Never carries the signed params. |
 
-Also `market.ErrNotImplemented` (a plain `error`; compare with `errors.Is`).
+Also `market.ErrNotImplemented` (a plain `error`; compare with `errors.Is`). **Deprecated**: no function returns it any more (it was the result of the removed `DownloadOHLC1Minute` / `DownloadOHLC1Day`). It stays only so old code compiles.
 
 ### 6.3 `ServerErrorCode` (`fc.ServerErrorCode`, an `int` type)
 
@@ -573,7 +630,7 @@ Also `market.ErrNotImplemented` (a plain `error`; compare with `errors.Is`).
 
 ### 6.4 Public constants (root package; `...Ms` values are milliseconds)
 
-`Version` `"3.4.2"`; `DefaultAPIURL`, `DefaultStreamingURL`, `DefaultTradingAPIDomain`, `DefaultTradingWSDomain`, `TradingWSPath` (`/ws/v3/trading`); `DefaultTimeoutMs` 60000, `DefaultMaxRetries` 5, `DefaultRetryDelayMs` 2000, `DefaultRateLimitPerSecond` 10, `DefaultMaxGetRetries` 3, `MaxAllowedGetRetries` 10, `DefaultOTPPollIntervalMs` 5000, `DefaultOTPPollMaxWaitMs` 60000, `MaxBatchOrders` 20, `MaxClientRequestIDLength` 20, `MaxAcceptLanguageLength` 35, `DefaultSize` 1000, `DefaultPage` 1, `HTTPStatusConflict` 409, `TokenExpirySkewMs` 30000, `SmartOTPPendingStatus` 202, `SmartOTPPendingCode` 401114, `RateLimitMaxRetries` 3, `RateLimitDefaultWaitMs` 1000, `RateLimitMaxWaitMs` 30000, `WSReconnectMaxDelayMs` 60000, `WSRateLimitBackoffMs` 30000, `WSRateLimitMaxWaitMs` 180000, `WSTokenRefreshLeadMs` 60000, `WSTokenRefreshMaxWaitMs` 86400000, `WSTokenRefreshMinIntervalMs` 30000, `WSServerMaxConnections` 10, `WSMaxFrameBytes` 4000, `TopicMarketFlag`; `DateLayout`, `DateTimeLayout`; `DefaultUserAgent`; header names `HeaderContentType`, `HeaderAccept`, `HeaderAuthorization`, `HeaderRetryAfter`, `HeaderRateLimitLimit`, `HeaderRateLimitRemaining`, `HeaderSignature`, `HeaderUserAgent`, `ContentTypeJSON`, `AuthSchemeBearer`; routes `WSRouteAck`, `WSRouteError`, `WSRouteListSubscription`, `WSRouteID`. Variables: `RefreshReauthCodes`, `SmartOTPTerminalCodes`, `TradingAPIPathPrefixes`.
+`Version` `"3.4.2"`; `DefaultAPIURL`, `DefaultStreamingURL`, `DefaultTradingAPIDomain`, `DefaultTradingWSDomain`, `TradingWSPath` (`/ws/v3/trading`); `DefaultTimeoutMs` 60000, `DefaultMaxRetries` 5, `DefaultRetryDelayMs` 2000, `DefaultRateLimitPerSecond` 10, `DefaultMaxGetRetries` 3, `MaxAllowedGetRetries` 10, `DefaultOTPPollIntervalMs` 5000, `DefaultOTPPollMaxWaitMs` 60000, `MaxBatchOrders` 20, `MaxClientRequestIDLength` 20, `MaxAcceptLanguageLength` 35, `MaxDownloadHosts` 16, `DefaultSize` 1000, `DefaultPage` 1, `HTTPStatusConflict` 409, `TokenExpirySkewMs` 30000, `SmartOTPPendingStatus` 202, `SmartOTPPendingCode` 401114, `RateLimitMaxRetries` 3, `RateLimitDefaultWaitMs` 1000, `RateLimitMaxWaitMs` 30000, `WSReconnectMaxDelayMs` 60000, `WSRateLimitBackoffMs` 30000, `WSRateLimitMaxWaitMs` 180000, `WSTokenRefreshLeadMs` 60000, `WSTokenRefreshMaxWaitMs` 86400000, `WSTokenRefreshMinIntervalMs` 30000, `WSServerMaxConnections` 10, `WSMaxFrameBytes` 4000, `TopicMarketFlag`; `DateLayout`, `DateTimeLayout`; `DefaultUserAgent`; header names `HeaderContentType`, `HeaderAccept`, `HeaderAuthorization`, `HeaderRetryAfter`, `HeaderRateLimitLimit`, `HeaderRateLimitRemaining`, `HeaderSignature`, `HeaderUserAgent`, `ContentTypeJSON`, `AuthSchemeBearer`; routes `WSRouteAck`, `WSRouteError`, `WSRouteListSubscription`, `WSRouteID`. Variables: `RefreshReauthCodes`, `SmartOTPTerminalCodes`, `TradingAPIPathPrefixes`.
 
 ---
 
@@ -626,8 +683,8 @@ Also `market.ErrNotImplemented` (a plain `error`; compare with `errors.Is`).
 Follow all of these when you write code that uses this SDK.
 
 1. **Never hard-code secrets.** `APIKey`, `APISecret`, `PrivateKey`, tokens, OTP codes and account numbers come from a secret store or environment variables. If a required value is missing, stop at startup with a clear error (fail fast); never fall back to a default or a sample value. Do not put real values in tests, comments, examples or sample config; use placeholders such as `YOUR_ACCOUNT_NO`.
-2. **Never log secrets or personal data:** no access or refresh token (`AccessToken()`, the string from `EnsureAuthenticated`), OTP, Smart OTP transaction id, `APISecret`, `PrivateKey`, signature, request body, account number, `ClientID` / `Username`, raw frames or whole model objects. Log `SSIError.Code`, `StatusCode` and the error type (`%T`), not `ResponseBody`.
-3. **Do not log a non-SDK error verbatim.** A network failure or timeout is returned as the standard Go error (for example `*url.Error`), and its text contains the full request URL with the query string, which can hold an account number. Log `%T` or unwrap to the cause (`errors.As(err, &urlErr)` then `urlErr.Err`).
+2. **Never log secrets or personal data:** no access or refresh token (`AccessToken()`, the string from `EnsureAuthenticated`), OTP, Smart OTP transaction id, `APISecret`, `PrivateKey`, signature, request body, account number, `ClientID` / `Username`, raw frames or whole model objects (the one exception is the masked DEBUG log of the SDK itself, section 2.4, for troubleshooting outside production). Log `SSIError.Code`, `StatusCode` and the error type (`%T`), not `ResponseBody`.
+3. **Do not log a non-SDK error verbatim.** A network failure or timeout is returned as the standard Go error (for example `*url.Error`), and its text contains the full request URL with the query string, which can hold an account number. Log `%T` or unwrap to the cause (`errors.As(err, &urlErr)` then `urlErr.Err`). **Exception:** the network errors of the `DownloadOHLC*` functions in their `data/file` (list) step are not `*url.Error`: the text is fixed (`GET /api/v3/data/file failed: connection error`, `timeout`, `TLS verification error` or `canceled`) and has no URL, so `errors.As(err, &urlErr)` does not match there (nor `*net.OpError`, nor an x509 error type). `errors.Is(err, context.Canceled)` and `errors.Is(err, context.DeadlineExceeded)` still work, and the error still has `Timeout() bool`. Every other REST endpoint is unchanged and still returns `*url.Error`.
 4. **Never auto-retry money-moving calls.** Do not wrap `PlaceOrder`, `PlaceLimitOrder`, `PlaceMarketOrder`, `PlaceATOOrder`, `PlaceATCOrder`, `ModifyOrderPrice`, `ModifyOrderPriceByOrderID`, `ModifyOrderQuantity`, `ModifyOrderQuantityByOrderID`, `CancelOrder`, `CancelOrderByOrderID`, `PlaceBatchOrders`, `CancelBatchOrders`, `PlaceFcoGtd`, `PlaceFcoStop`, `PlaceFcoStopLimit`, `PlaceFcoTrailingStop`, `PlaceFcoTrailingStopLimit`, `PlaceFcoOco`, `PlaceFcoBullBear`, `CancelFco`, or the trading WebSocket twins (`PlaceOrder`, `AmendOrder`, `CancelOrder`, `PlaceBatchOrders`, `CancelBatchOrders`, `BatchNewOrders`, `BatchCancelOrders`, `PlaceFCO`, `CancelFCO`, `Command`, `Client.Request`, `Client.RequestStream`) in a retry loop or retry policy. The SDK sends them once on purpose. The same applies to any money transfer your application does.
 5. **Unknown outcome = check first, never resend blindly.** On a timeout, a connection error, a `failed to send` `*fc.WebSocketError`, a closed socket, a cancelled `ctx`, a 5xx or a `*fc.DuplicateRequestError`: query the order book (REST `GetTodayOrdersWithOptions` or WebSocket `QueryOrderBook`) and the order events, match on your `clientRequestID`, then let the user decide. Only resend with the **same** `clientRequestID` after confirming the order does not exist; a reused id gives 409. Never resend under a new id. A signature refusal (401006/401008/401013) means the command was not executed: fix the key, do not resend automatically.
 6. **Always set and keep your own `clientRequestID`** (`trading.WithClientRequestID`, at most 20 characters, unique per order, generated with `crypto/rand`, never `math/rand`) so the order can be found after an unknown outcome.
@@ -638,7 +695,7 @@ Follow all of these when you write code that uses this SDK.
 11. **Build `Config` with `ssi.NewConfig`** and set fields by name; never use a positional `Config` literal.
 12. **Context and cancellation:** pass a `context.Context` with a deadline to every `tradingws` call and to `EnsureAuthenticatedWith`. Cancelling a context after a command was written does not un-send it (see rule 5). REST service methods take no context: bound them with `Config.TimeoutMs` (keep it above 0) and `MaxGetRetries`.
 13. **Dates:** FCO create `yyyy/MM/dd HH:mm:ss` (window at most 31 days); FCO list, WebSocket order book, master data, securities summary, corporate actions, historical summaries: `yyyy/MM/dd` (`time.Format(fc.DateLayout)`).
-14. **Do not call** `DownloadOHLC1Minute` / `DownloadOHLC1Day`, `GetOHLC1WeekHistorical` / `GetOHLC1MonthHistorical`, the deprecated `ssi.Client` or `ConnectRestOnly`.
+14. **Do not call** `GetOHLC1WeekHistorical` / `GetOHLC1MonthHistorical`, the deprecated `ssi.Client` or `ConnectRestOnly`. `DownloadOHLC1Minute` / `DownloadOHLC1Day` no longer exist; use the `DownloadOHLCBy...` functions (4.3), and never log or store the download link (the SDK never exposes it).
 15. **Streaming:** after `"reconnected"`, re-fetch state over REST; do not assume no events were missed. Do not branch on `CloseInfo.Reason` or `SubscribeAckResult.Message`. Keep callbacks short.
 16. **Least privilege:** request only the API scopes your feature needs; subscribe to one account, not `*`, when you only need one.
 17. **Do not disable TLS verification** or bypass the signing path, even in development code.
@@ -754,6 +811,49 @@ func PrintDailyCloses(auth *ssi.Auth, symbol string) error {
 		fmt.Println("lot size:", *info.LotSize)
 	}
 	return nil
+}
+```
+
+Downloading OHLC files (see 4.3 for the rules; the example has not been run against the real server):
+
+```go
+package example
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	fc "github.com/SSI-Securities-Inc/ssi-sdk-go/v3"
+	"github.com/SSI-Securities-Inc/ssi-sdk-go/v3/market"
+	"github.com/SSI-Securities-Inc/ssi-sdk-go/v3/ssi"
+)
+
+// DownloadMinuteFiles saves the 1m files that cover a range into destDir. The files are whole
+// weeks, so filter the rows by date yourself after reading the Parquet files.
+func DownloadMinuteFiles(ctx context.Context, auth *ssi.Auth, destDir string) error {
+	data := ssi.NewData(auth)
+	files, err := data.MarketData.DownloadOHLCByRange(ctx, "SSI", market.TimeframeMinute1,
+		"2026/11/02", "2026/11/13", destDir,
+		market.WithOverwrite(false), market.WithFileDeadline(10*time.Minute))
+	if err != nil {
+		var ve *fc.ValidationError
+		if errors.As(err, &ve) {
+			return fmt.Errorf("fix the arguments: %w", err) // nothing was sent
+		}
+		return err // no files are returned; run again to continue (files already saved are kept)
+	}
+	for _, f := range files {
+		fmt.Println(f.Path, f.SizeBytes, f.AlreadyExisted, *f.PeriodStart, *f.PeriodEnd)
+	}
+
+	// 15m of one year, and the whole 1d history (refreshed, because that file grows every day).
+	if _, err = data.MarketData.DownloadOHLCByYear(ctx, "SSI", market.TimeframeMinute15, 2025, destDir); err != nil {
+		return err
+	}
+	_, err = data.MarketData.DownloadOHLCDailyHistory(ctx, "SSI", destDir, market.WithOverwrite(true))
+	return err
 }
 ```
 
@@ -957,8 +1057,10 @@ Changes that can need a code change:
 - **Trading WebSocket signature `auto` signs as hex and never re-sends** (was base64, then a hex retry). If your key is registered for base64, pass `tradingws.WithSignatureEncoding(tradingws.EncodingBase64)`. Branch on `ErrorCode`, not on the error text (it changed).
 - **New local checks** return `*fc.ValidationError` before sending: `QueryOrderBook` without `FromDate` / `ToDate`; `fco.list` dates with a time (`GetFcoByDate`, `ListFCO`); `GetIndexSummaryHistorical` / `GetBoardSummaryHistorical` with a bad `tradingDate`; year `0000` in any date.
 - **Positional struct literals** of structs that gained fields (including `Config`) no longer compile; use field names.
+- **Network errors of `DownloadOHLC*` in the `data/file` step are no longer `*url.Error`** (no URL, query or address in the error): `errors.As` to `*url.Error`, `*net.OpError` or an x509 type no longer matches there. Use `errors.Is(err, context.Canceled)` / `context.DeadlineExceeded`, or the error text (see 8 rule 3). Other REST endpoints are unchanged.
+- **`DownloadOHLC1Minute` and `DownloadOHLC1Day` are removed** (BREAKING, no alias; they only ever returned `market.ErrNotImplemented`). Use `DownloadOHLCByDate` / `ByRange` / `ByYear` / `DownloadOHLCDailyHistory` (4.3). `market.ErrNotImplemented` stays as a deprecated variable that nothing returns.
 
-Additions: `Config.MaxGetRetries`, `Config.AcceptLanguage` (opt-in) with `ValidateMaxGetRetries` / `ValidateAcceptLanguage`; `transport.CloseInfo` with `SetOnClose` / `LastCloseInfo` on the stream and the trading WebSocket; `tradingws` `SubscribeWithAck`, `SubscribeOrderEventsWithAck`, `SubscribePortfolioEventsWithAck`; typed WebSocket `PlaceBatchOrders` / `CancelBatchOrders`; 41 `...Raw` exact strings on Data REST models (incl. `VolumeRaw`); `portfolio` `...WithOptions` methods (`WithQuerySummary`, `WithSymbol`, `WithOrderStatus`); `EquityAccountBalance.HasXxx` flags; `PortfolioMessage.NotifyID` / `ConnectionID`; `Response.ServerProcessingTime`; `TradingEvent` helpers; `FCOCancelResponse.Username`; `stream.StreamingTypeFCOOrder`; six `ServerErrorCode` constants (401106-401108, 499, 500100, 500101); log level `WARN` (alias `WARNING`).
+Additions: `Config.MaxGetRetries`, `Config.AcceptLanguage` (opt-in) with `ValidateMaxGetRetries` / `ValidateAcceptLanguage`; `Config.DownloadHosts` with `ValidateDownloadHosts` (`MaxDownloadHosts` 16); the OHLC file download `DownloadOHLCByDate` / `DownloadOHLCByRange` / `DownloadOHLCByYear` / `DownloadOHLCDailyHistory` with `market.OHLCFile` and `market.DownloadOption` (4.3); `transport.CloseInfo` with `SetOnClose` / `LastCloseInfo` on the stream and the trading WebSocket; `tradingws` `SubscribeWithAck`, `SubscribeOrderEventsWithAck`, `SubscribePortfolioEventsWithAck`; typed WebSocket `PlaceBatchOrders` / `CancelBatchOrders`; 41 `...Raw` exact strings on Data REST models (incl. `VolumeRaw`); `portfolio` `...WithOptions` methods (`WithQuerySummary`, `WithSymbol`, `WithOrderStatus`); `EquityAccountBalance.HasXxx` flags; `PortfolioMessage.NotifyID` / `ConnectionID`; `Response.ServerProcessingTime`; `TradingEvent` helpers; `FCOCancelResponse.Username`; `stream.StreamingTypeFCOOrder`; six `ServerErrorCode` constants (401106-401108, 499, 500100, 500101); log level `WARN` (alias `WARNING`).
 
 Other behaviour changes: topic filters `A-B` are lists of codes (up to 100, `_` allowed); reconnect re-sends only what is still subscribed (at most 100 topics); stream 429 wait clamped to 30 s - 3 min; stream proactive token refresh capped at 24 h per wait and at least 30 s apart; `FCOInfo` / `FCOOrderUpdateMessage` no longer print the user identifier; date errors show at most 32 characters of the value; a huge trading WebSocket `resetMs` no longer turns into a negative wait; `SecuritiesInfo.Index` and `SecuritiesSummary.Ceiling` / `Floor` / `RefPrice` marked deprecated (never sent).
 
@@ -975,5 +1077,5 @@ Other behaviour changes: topic filters `A-B` are lists of codes (up to 100, `_` 
 - REST order book: `GetHistoricalOrders...` does not check the date format or range locally. `WithQuerySummary`, `WithSymbol`, `WithOrderStatus` are passed unchecked.
 - `Config.String()` does not print `MaxGetRetries` or `AcceptLanguage`.
 - The trading WebSocket does not reconnect or resubscribe, and does not read `Config.Proxy`.
-- `DownloadOHLC1Minute` / `DownloadOHLC1Day` are not implemented; `1w` / `1M` candles are refused by the server.
+- `1w` / `1M` candles are refused by the server. `DownloadOHLC1Minute` / `DownloadOHLC1Day` were removed in 3.4.2. The OHLC file download (4.3) has not been checked against the real server; the download host, the error codes and the Parquet content come from the server source code only.
 - `internal/...` packages (including `internal/util` date helpers) cannot be imported from outside this module.

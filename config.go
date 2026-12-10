@@ -73,6 +73,15 @@ type Config struct {
 	OTPPollIntervalMs int
 	// OTPPollMaxWaitMs is the total time to keep polling for Smart OTP approval, in milliseconds.
 	OTPPollMaxWaitMs int
+	// DownloadHosts lists the entries (host or host:port, port 443 when omitted) that may serve an
+	// OHLC file download link, besides the host and port of APIURL. A link is accepted only when
+	// both its host and its port match; a link to any other host or port is refused and the access
+	// token is not sent to it. An IP literal is accepted only when that exact host and port are
+	// listed here. Empty (the default) allows only the host and port of APIURL. At most MaxDownloadHosts
+	// entries, each ASCII with no scheme, path, user info, space or control character (see
+	// ValidateDownloadHosts). A bad value is refused with a *ValidationError by the first request
+	// of the client, which sends nothing.
+	DownloadHosts []string
 }
 
 // NewConfig creates a new Config with default values.
@@ -139,10 +148,103 @@ func ValidateAcceptLanguage(tag string) error {
 	return nil
 }
 
+// MaxDownloadHosts is the most entries Config.DownloadHosts accepts.
+const MaxDownloadHosts = 16
+
+// maxDownloadHostLen is the longest single DownloadHosts entry (a 253-character name, ":65535").
+const maxDownloadHostLen = 260
+
+// ValidateDownloadHosts checks a Config.DownloadHosts value: nil or empty is valid. Otherwise at
+// most MaxDownloadHosts entries, each one "host" or "host:port" in ASCII: a DNS name or IPv4
+// address (letters, digits, '.', '-'), or an IPv6 address in square brackets, and an optional port
+// 1 to 65535. A scheme, path, user info, query, space, control character or non-ASCII character
+// is refused. The error is a *ValidationError with a fixed message that never contains a value.
+func ValidateDownloadHosts(hosts []string) error {
+	if len(hosts) > MaxDownloadHosts {
+		return NewValidationError(fmt.Sprintf("DownloadHosts has too many entries (max %d)", MaxDownloadHosts))
+	}
+	for _, entry := range hosts {
+		if !validDownloadHost(entry) {
+			return NewValidationError("DownloadHosts entries must be host or host:port in ASCII, with no scheme, path, user info or space")
+		}
+	}
+	return nil
+}
+
+func validDownloadHost(entry string) bool {
+	if entry == "" || len(entry) > maxDownloadHostLen {
+		return false
+	}
+	for i := 0; i < len(entry); i++ {
+		if entry[i] <= 0x20 || entry[i] >= 0x7f {
+			return false
+		}
+	}
+	host, port := entry, ""
+	if entry[0] == '[' {
+		end := strings.IndexByte(entry, ']')
+		if end < 0 {
+			return false
+		}
+		inner := entry[1:end]
+		if !strings.Contains(inner, ":") {
+			return false
+		}
+		for i := 0; i < len(inner); i++ {
+			b := inner[i]
+			if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.') {
+				return false
+			}
+		}
+		rest := entry[end+1:]
+		switch {
+		case rest == "":
+		case rest[0] == ':':
+			port = rest[1:]
+		default:
+			return false
+		}
+		return port == "" || validPort(port)
+	}
+	if i := strings.IndexByte(entry, ':'); i >= 0 {
+		host, port = entry[:i], entry[i+1:]
+		if !validPort(port) {
+			return false
+		}
+	}
+	if host == "" || len(host) > 253 || host[0] == '.' || host[0] == '-' || host[len(host)-1] == '-' || host[len(host)-1] == '.' {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		b := host[i]
+		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validPort(p string) bool {
+	if p == "" || len(p) > 5 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+		n = n*10 + int(p[i]-'0')
+	}
+	return n >= 1 && n <= 65535
+}
+
 // Normalized returns a copy of c with blank endpoints and invalid numeric settings replaced by
 // their defaults. c itself is never modified.
 func (c *Config) Normalized() *Config {
 	n := *c
+	if c.DownloadHosts != nil {
+		n.DownloadHosts = append([]string(nil), c.DownloadHosts...)
+	}
 	if strings.TrimSpace(n.APIURL) == "" {
 		n.APIURL = DefaultAPIURL
 	}

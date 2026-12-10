@@ -120,6 +120,46 @@ README); `ssi` is the facade package.
   and 401106-401108 and 500100/500101 can mean something different in the Data and Trading APIs, so branch on the code **and**
   the API, not on the name alone. They are also in `knownServerErrorCodes` (see Changed).
 - Log level `WARN` (alias `WARNING`), see Changed.
+- **DEBUG log of REST requests and responses.** With `Config.LogLevel = "DEBUG"` the REST client prints one request line
+  (`-->`) and one response line (`<--`) for every HTTP send: method, path, query, headers, body, `status`, `ms`, `size`, and
+  `try=k` from the second attempt of one call. Secrets are masked before the line is built: headers outside an allowlist show
+  their name only, `Authorization` shows `Bearer [redacted]`, and passwords, API keys and secrets, tokens, OTP/PIN,
+  signatures, cookies, customer identity fields, `clientId`, `deviceId`, `username` and every `dataLink` show `[redacted]`.
+  An account number keeps its last 3 characters (`***789`); authentication bodies show `[redacted: auth body]`; `code` is
+  masked in the request body of a call under `/api/v3/trading/`. A masking error, the 250 ms budget, JSON nested over 64
+  levels, a body that claims to be JSON but does not parse and names something sensitive, or a request under
+  `/api/v3/trading/` whose JSON does not parse show `[redacted: unable to log body]` (fail closed). Each field is cut to
+  4096 bytes after masking (` [truncated N bytes]`) and a body over 4 MiB is skipped. Business data (symbols, prices,
+  quantities, order ids, balances) is **not** masked. At any other level nothing extra is printed and no masking work is
+  done. The `DownloadOHLC*` functions print every request with `[seg i/N]` (list request i of N planned) and `[file k/M]`
+  (file k of the M files of that segment); the list step is printed in full with `dataLink` masked, the download step
+  prints metadata only (method, path, `status`, `ms`, `size`: no query, headers, body, link, file name or content).
+  **DEBUG logs contain business data such as order contents and balances even though secrets are masked; do not enable
+  DEBUG in production, and treat DEBUG logs as sensitive.** Known limits are listed under Known limitations; the rules are
+  in `AGENT.md` 2.4 and README section 8.
+- **OHLC file download** (`market.Service`): `DownloadOHLCByDate`, `DownloadOHLCByRange`, `DownloadOHLCByYear` (timeframe `1m`
+  or `15m`) and `DownloadOHLCDailyHistory` (the single `1d` file). Each takes `ctx` first and `...DownloadOption` last, asks
+  the server for one-time download links (`GET data/file`), downloads the Parquet files (`GET data/download`) one after the
+  other into a directory you choose, and returns `[]market.OHLCFile`. A file is the server's whole week (`1m`), month (`15m`)
+  or the whole history (`1d`), so it can hold rows outside the range you asked for; the SDK does not read or trim Parquet.
+  No data gives an empty slice. A failure stops the call at once and returns no files; files finished before it stay on disk.
+  Files are written with mode `0600` (applies on Unix only) through a `.part` file that is renamed when complete. The download link and its token
+  are never logged, returned or put in an error; the access token is sent only to a permitted host and redirects are not
+  followed. See README section 3.1 and `AGENT.md` 4.3 and 9.2.
+- `market.OHLCFile`: `Path`, `Symbol`, `Timeframe`, `PeriodStart`, `PeriodEnd` (`*time.Time`, `nil` for `1d`), `SizeBytes`,
+  `AlreadyExisted`.
+- `market.DownloadOption`: `WithOverwrite(bool)` (default `false`: an existing file is kept), `WithMaxFileBytes(int64)`
+  (default 2 GiB), `WithMaxRequests(int)` (default 60: the most `data/file` requests a call plans, one per part of a `1m` range, always one for
+  `15m` and `1d`; a new link asked for during a retry is not counted) and `WithFileDeadline(time.Duration)`
+  (default 30 minutes per file, all attempts and waits together; running out is a final `*APIError`). A value of 0 or less is
+  refused with `*ValidationError`.
+- **`Config.DownloadHosts`** (`[]string`, default empty) and `ssisdk.ValidateDownloadHosts` (`ssisdk.MaxDownloadHosts` = 16):
+  hosts (`host` or `host:port`, port 443 when omitted) that may serve a download link besides the host name and port of `APIURL`.
+  A link is accepted only when both its host and its port match (a link without a port counts as 443 for https). An IP literal
+  is accepted only when that exact host and port are listed here; equal to the `APIURL` host is not enough. A bad value is refused with `*ValidationError` by the first request of the
+  client. Set it only in `Config`; there is no option for it.
+- None of this has been checked against the real server: it is built from the FastConnect source code of this version, and
+  the behaviour of the deployed environment (link host, error codes, file contents) is not confirmed.
 
 ### Changed
 - **DEFAULT CHANGE: REST GET retry is on by default.** A GET is now retried automatically, up to `Config.MaxGetRetries` = 3
@@ -214,6 +254,15 @@ README); `ssi` is the facade package.
   (for example 1006 when the network drops) is logged at **WARN**; 1000/1001 stay at INFO. The line has the code and the short
   cleaned reason only. (Internal: the numeric value of the internal `LevelError` went from 2 to 3; the logger is in `internal` and
   cannot be imported, so no caller is affected.)
+- **Network errors of `DownloadOHLC*` in the `data/file` (list) step are no longer `*url.Error`.** A `*url.Error` carries the
+  full request URL with its query string, so the list step now returns an error with a fixed text and no URL, query or
+  address: `GET /api/v3/data/file failed: <connection error|timeout|TLS verification error|canceled>`. Callers that matched
+  a connection failure with `errors.As(err, &urlErr)` (or to `*net.OpError`, or to an x509 error type) no longer match it
+  there. `errors.Is(err, context.Canceled)` and `errors.Is(err, context.DeadlineExceeded)` are still true, and the error
+  still has `Timeout()` and `Temporary()`. Other REST endpoints are **unchanged** and still return `*url.Error`. Errors the
+  server answers (`*APIError`, `*ForbiddenError`, `*RateLimitError`) are unchanged. The ERROR log line of this step shows
+  the kind only. In the download step (`data/download`) there was never a `*url.Error`: a connection failure is an
+  `*APIError`.
 - Overflow guards on the retry arithmetic: `BackoffDelayMs` (reconnect), the 429 wait (`rateWait`), `retryBackoffMs` and
   `retryTimeoutBackoffMs` clamp the exponent before shifting. Results for ordinary inputs are unchanged. Only unusual inputs
   differ: `rateWait` with an attempt below 0 now waits 1000 ms (it used to wait 0 and retry at once) and with 64 or more it
@@ -222,8 +271,10 @@ README); `ssi` is the facade package.
 - **Batch limit:** `Config.MaxBatchOrders` stays **20** (the SDK default; a larger batch is refused locally). The comment that said
   "server default 20" was wrong: the FastConnect server code defaults to 50 per batch, and the production value is not confirmed.
   Whether to change the default is left to the person responsible for order limits.
-- Docs: `DownloadOHLC1Minute` / `DownloadOHLC1Day` still return `market.ErrNotImplemented`, but the old comment "the server has no
-  data/file endpoint" was wrong. The server has `GET data/file` and `GET data/download`; this SDK does not support them yet.
+- Docs: the old comment on `DownloadOHLC1Minute` / `DownloadOHLC1Day` that said "the server has no data/file endpoint" was wrong.
+  The server has `GET data/file` and `GET data/download`; this SDK now supports them through `DownloadOHLCByDate`,
+  `DownloadOHLCByRange`, `DownloadOHLCByYear` and `DownloadOHLCDailyHistory`, and the two old functions are removed (see Added
+  and Removed).
   Other comment fixes: the stream frame limit (4096 is only the server's read buffer; the SDK still splits requests at about
   4000 bytes as a precaution), `retryAfter` (the stream server sends none), `stream.OrderStatusMessage` (`Message` is always the
   reject reason; `ErrorCode` is read but the server leaves it empty), the `IntervalMessage.Type` of index candles (always the trade
@@ -277,8 +328,17 @@ README); `ssi` is the facade package.
 - Marked with `// Deprecated:` because the server does not send them (they stay and read as before): `market.SecuritiesInfo.Index`,
   `market.SecuritiesSummary.Ceiling`, `Floor` and `RefPrice` (each is always empty / zero; use `GetMasterData` for the
   ceiling, floor and reference price). The old `Deprecated` notes on
-  `market.DownloadDataRequest` and `market.DownloadData` keep their status; only the reason text was corrected (see Changed).
-  Nothing was removed.
+  `market.DownloadDataRequest` and `market.DownloadData` keep their status; only the reason text was corrected (nothing uses these models; the `DownloadOHLC*` methods return `[]OHLCFile`).
+- `market.ErrNotImplemented`: no longer returned by any function (see Removed). The variable stays so code that refers to it
+  still compiles; it will be removed in the next major version.
+
+### Removed
+- **BREAKING** `market.Service.DownloadOHLC1Minute` and `market.Service.DownloadOHLC1Day` (signature `(symbol string)
+  ([]OHLCData, error)`). They only ever returned `market.ErrNotImplemented`, so no caller got data from them, but code that
+  calls them no longer compiles. There is no alias. Use `DownloadOHLCByDate`, `DownloadOHLCByRange`, `DownloadOHLCByYear` or
+  `DownloadOHLCDailyHistory` (see Added); they return `[]market.OHLCFile` (paths of Parquet files), not `[]OHLCData`. For bars
+  in memory use `GetOHLCAll` or `IterOHLC`. This replaces the older notes in this file that say these two functions still
+  return `ErrNotImplemented` and that the SDK does not support `data/file` yet; those notes describe earlier states.
 
 ### Known limitations
 - Four pairs of constants share one number, so `ServerErrorCode` cannot tell them apart: `ErrOTPSendFailed` / `ErrSymbolRequired`
@@ -309,6 +369,13 @@ README); `ssi` is the facade package.
   end. None exists in this repository.
 - `Config.String()` does not print the new `MaxGetRetries` and `AcceptLanguage`; read the fields directly when checking a
   configuration.
+- DEBUG log masking is best effort: JSON nested through 6 or more levels (a JSON text inside a string of another JSON text; in a body, from 7) can leave a secret in
+  the query, path or a header; a secret that contains an encoded `&` in the query is cut (`token=A%26B` shows
+  `token=[redacted]&B`); broken JSON syntax in the query, path or a header may not be masked; `Basic <credential>` outside the
+  `Authorization` header is not masked; prose that contains a sensitive word can be masked too much (`Bearer bonds`,
+  `key: lime pie`); a body that claims to be JSON, does not parse and contains a common word such as `key`, `pin` or
+  `session` is not shown. The server's `msg` text and the `ResponseBody` of an error are not masked by this feature, so
+  server content can reach `Error()` and the ERROR log lines.
 
 ### Notes
 - Version `3.4.2` (`version.go`). Go 1.22 or later; no new dependency.
@@ -465,7 +532,7 @@ README); `ssi` is the facade package.
 - **BREAKING** `APIError.Code` is the server's error code when the body has one (HTTP status stays in `StatusCode`).
   HTTP 200 carrying a `code` other than 200/204 is an `APIError`; the empty-result marker `{"code": 204}` yields empty results.
 - **BREAKING** `Account.AccountType` is a pointer (`nil` when the server omits it; unknown type kept as the raw string).
-- **BREAKING** `Download*` return `ErrNotImplemented` (the server has no `data/file` endpoint yet). (Superseded in 3.4.2: the server exposes `GET data/file` and `GET data/download`, the SDK still does not support them; see the 3.4.2 section.)
+- **BREAKING** `Download*` return `ErrNotImplemented` (the server has no `data/file` endpoint yet). (Superseded in 3.4.2: the server exposes `GET data/file` and `GET data/download`, the SDK now supports them through `DownloadOHLCByDate`, `DownloadOHLCByRange`, `DownloadOHLCByYear` and `DownloadOHLCDailyHistory`, and `DownloadOHLC1Minute` / `DownloadOHLC1Day` are removed; see the 3.4.2 section.)
 - **BREAKING** `GetOHLC1WeekHistorical` / `GetOHLC1MonthHistorical` return `ValidationError` (the server rejects them, 400210).
 - **BREAKING** `GetIndexSummary*`, `GetBoardSummary*` and `GetSecuritiesInfo` return `nil, nil` when nothing is found.
   Optional market fields are pointers.
@@ -525,7 +592,7 @@ README); `ssi` is the facade package.
 - `Sign` returns `ValidationError` for a missing or malformed `PrivateKey` (fail closed, no key material in the message).
 
 ### Not implemented (by design, pending decisions; same as Python)
-- Bulk OHLC download (`DownloadOHLC*`: the server has no `data/file` endpoint yet). (Superseded in 3.4.2: the server exposes `GET data/file` and `GET data/download`, the SDK still does not support them; see the 3.4.2 section.)
+- Bulk OHLC download (`DownloadOHLC*`: the server has no `data/file` endpoint yet). (Superseded in 3.4.2: the server exposes `GET data/file` and `GET data/download`, and the SDK now supports them through `DownloadOHLCByDate`, `DownloadOHLCByRange`, `DownloadOHLCByYear` and `DownloadOHLCDailyHistory`; `DownloadOHLC1Minute` / `DownloadOHLC1Day` are removed; see the 3.4.2 section.)
 - A dedicated `fcoEvent` stream (same as Python): FCO changes arrive as `FCOOrderUpdateMessage` on `order.<account>`.
 - Python-only items with no Go equivalent: sync/async duality (Go calls are blocking; cancel with the `context` passed to
   the experimental client), `__getattr__` delegation and IDE-typing aliases (`PriceLike`, `NumberLike`, ...),
